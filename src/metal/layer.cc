@@ -19,12 +19,15 @@
 #include <vector>
 
 #include "command_state.h"
+#include "hd530_mods.h"
 #include "present_pacing.h"
 #include "render_scale.h"
+#include "nightcap/base/fg_mouse.h"
 #include "nightcap/graphics/pacing.h"
 #include "nightcap/graphics/surface_commits.h"
 #include "nightcap/graphics/vulkan_present_mode.h"
 #include "nightcap/perf/trace.h"
+#include "nightcap/upscale/framegen.h"
 
 namespace nightcap::metal {
 namespace {
@@ -163,6 +166,19 @@ public:
         changed_.wait(guard, [&] { return !drawable.queued || drawable.taken || stopped_; });
     }
 
+    bool HasPending() {
+        const std::lock_guard guard(lock_);
+        return pending_ != nullptr;
+    }
+
+    bool WaitUnlessPending(std::uint64_t wait_ns) {
+        std::unique_lock guard(lock_);
+        if (pending_ != nullptr || stopped_) return false;
+        changed_.wait_for(guard, std::chrono::nanoseconds(wait_ns),
+                          [&] { return pending_ != nullptr || stopped_; });
+        return pending_ == nullptr && !stopped_;
+    }
+
 private:
     Presenter() {
         std::atexit([] { Get().Stop(); });
@@ -273,11 +289,17 @@ Result<std::shared_ptr<Layer>> Layer::Create(std::shared_ptr<Device> device, SDL
 }
 
 void Layer::Close() {
+    {
+        const std::lock_guard close_guard(close_lock_);
+        closing_.store(true, std::memory_order_release);
+    }
+    close_cv_.notify_all();
     DrainEncodeThread();
     DrainPresents();
     const std::lock_guard guard(lock_);
     {
         const std::lock_guard queue(device_->queue_lock());
+        framegen_.reset();
         overlay_.reset();
         scaler_.reset();
     }
@@ -423,14 +445,14 @@ Result<void> Layer::Present(const Drawable& drawable) {
     SummarizeFrame(presented_ns);
     if (trace != nullptr) RecordProfiledFrame(trace, presented_ns);
     perf::TraceScope scope(trace, "present drawable", "present");
-    const std::lock_guard guard(lock_);
+    std::unique_lock<std::recursive_mutex> guard(lock_);
     struct Returned {
         Layer* layer;
         const Drawable& drawable;
         ~Returned() { layer->Return(drawable); }
     } returned{this, drawable};
     if (!drawable.texture->IsLive()) return fail("the drawable's image is gone");
-    const std::lock_guard queue(device_->queue_lock());
+    std::unique_lock<std::mutex> queue(device_->queue_lock());
     graphics::VulkanSwapchain::Frame frame = drawable.frame;
     if (drawable.scaled) {
         Result<VkSemaphore> scaled = scaler_ != nullptr ? scaler_->Scale(frame) : fail("the scaler was dropped");
@@ -450,6 +472,276 @@ Result<void> Layer::Present(const Drawable& drawable) {
         if (const std::shared_ptr<const graphics::OverlayFrame> shown =
                 graphics::OverlayCompositor::Showing(window_, frame.extent)) {
             DrawOverlay(frame, *shown);
+        }
+    }
+    if (GetHd530Mods().framegen && !framegen_failed_ && !closing_.load(std::memory_order_acquire)) {
+        if ((swapchain_->usage() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
+            std::fprintf(stderr, "[nightcap-mod] Nightcap-FG off: swapchain lacks TRANSFER_SRC\n");
+            framegen_failed_ = true;
+        } else {
+            if (framegen_ == nullptr) {
+                Result<std::unique_ptr<upscale::FrameGen>> made = upscale::FrameGen::Create(device_->vulkan());
+                if (!made) {
+                    std::fprintf(stderr, "[nightcap-mod] Nightcap-FG off: %s\n", made.error().message.c_str());
+                    framegen_failed_ = true;
+                } else {
+                    framegen_ = std::move(*made);
+                }
+            }
+            if (framegen_ != nullptr) {
+                if (fg_generation_ != frame.generation) {
+                    framegen_->Reset();
+                    fg_generation_ = frame.generation;
+                }
+                const std::uint64_t now_ns = graphics::SteadyNowNs();
+                bool scene_cut = false;
+                if (fg_last_real_ns_ != 0 && now_ns > fg_last_real_ns_) {
+                    const std::uint64_t dt = now_ns - fg_last_real_ns_;
+                    if (dt > 200'000'000ULL) {
+                        scene_cut = true;
+                    } else {
+                        const double clamped = std::clamp(static_cast<double>(dt), 8'000'000.0, 66'000'000.0);
+                        fg_ema_interval_ns_ = 0.75 * fg_ema_interval_ns_ + 0.25 * clamped;
+                    }
+                }
+                fg_last_real_ns_ = now_ns;
+                const FrameGenCamera cam = TakeFrameGenCamera();
+                if (cam.valid && cam.reset) scene_cut = true;
+
+                // Online SDL3 mouse-to-UV camera calibration for SpaceWarp.
+                const auto [cal_dx, cal_dy] = fg_mouse::TakeCalDelta();
+                if (cam.valid && !cam.reset) {
+                    const float z = 0.996F;
+                    const auto& m = cam.clip_to_previous;
+                    const float mx = m[8] * z + m[12];
+                    const float my = m[9] * z + m[13];
+                    const float mw = m[11] * z + m[15];
+                    if (std::abs(mw) > 1.0e-5F) {
+                        const float cx = 0.5F * (mx / mw);
+                        const float cy = -0.5F * (my / mw);
+                        if (std::abs(cal_dx) > 3.0F && std::abs(cx) > 0.0008F) {
+                            const float ratio = std::clamp(cx / cal_dx, -0.008F, 0.008F);
+                            fg_uv_per_mouse_x_ =
+                                fg_mouse_calibrated_ ? (0.85F * fg_uv_per_mouse_x_ + 0.15F * ratio) : ratio;
+                            fg_mouse_calibrated_ = true;
+                        }
+                        if (std::abs(cal_dy) > 3.0F && std::abs(cy) > 0.0008F) {
+                            const float ratio = std::clamp(cy / cal_dy, -0.008F, 0.008F);
+                            fg_uv_per_mouse_y_ =
+                                fg_mouse_calibrated_ ? (0.85F * fg_uv_per_mouse_y_ + 0.15F * ratio) : ratio;
+                            fg_mouse_calibrated_ = true;
+                        }
+                    }
+                }
+
+                const Hd530Mods::FgMode mode = GetHd530Mods().fg_mode;
+                const char* mode_label = mode == Hd530Mods::FgMode::kSpaceWarp ? "spacewarp"
+                                       : mode == Hd530Mods::FgMode::kMulti3x   ? "3x"
+                                       : mode == Hd530Mods::FgMode::kAuto4x    ? "4x"
+                                                                               : "dlss";
+                if (!fg_logged_split_ && cam.pure3d_view != VK_NULL_HANDLE && cam.depth_view != VK_NULL_HANDLE) {
+                    fg_logged_split_ = true;
+                    std::fprintf(stderr,
+                                 "[nightcap-mod] Nightcap-FG v2: Split-Layer Pure-3D (%ux%u) + "
+                                 "Real 3D Depth (%ux%u) active [mode=%s]\n",
+                                 cam.pure3d_extent.width, cam.pure3d_extent.height, cam.depth_extent.width,
+                                 cam.depth_extent.height, mode_label);
+                }
+
+                const upscale::FrameGenCamera fg_in{
+                    cam.clip_to_previous, cam.reset, cam.valid,
+                    cam.pure3d_view, cam.pure3d_extent,
+                    cam.depth_view, cam.depth_extent,
+                    cam.pure3d_keep, cam.depth_keep};
+
+                const auto record_fg_stats = [&](bool generated, bool acq_miss) {
+                    ++fg_real_count_;
+                    if (generated) {
+                        ++fg_gen_count_;
+                    } else if (acq_miss) {
+                        ++fg_skip_acq_;
+                    } else {
+                        ++fg_skip_cut_;
+                    }
+                    if (framegen_->last_gpu_ms() > 0.0) {
+                        fg_gpu_ms_sum_ += framegen_->last_gpu_ms();
+                        ++fg_gpu_samples_;
+                    }
+                    if (fg_win_start_ns_ == 0) fg_win_start_ns_ = now_ns;
+                    if (now_ns - fg_win_start_ns_ >= 10'000'000'000ULL) {
+                        const double sec = static_cast<double>(now_ns - fg_win_start_ns_) / 1e9;
+                        const double real_fps = static_cast<double>(fg_real_count_) / sec;
+                        const double out_fps = static_cast<double>(fg_real_count_ + fg_gen_count_) / sec;
+                        const double avg_ms =
+                            fg_gpu_samples_ > 0 ? fg_gpu_ms_sum_ / static_cast<double>(fg_gpu_samples_) : 0.0;
+                        std::fprintf(stderr,
+                                     "[nightcap-mod] FrameGen(%s): %.1fs real %.1f fps -> out %.1f fps "
+                                     "(+%llu gen, skip acq=%llu cut=%llu), fg_gpu %.2f ms\n",
+                                     mode_label, sec, real_fps, out_fps,
+                                     static_cast<unsigned long long>(fg_gen_count_),
+                                     static_cast<unsigned long long>(fg_skip_acq_),
+                                     static_cast<unsigned long long>(fg_skip_cut_), avg_ms);
+                        fg_win_start_ns_ = now_ns;
+                        fg_real_count_ = fg_gen_count_ = fg_skip_acq_ = fg_skip_cut_ = fg_gpu_samples_ = 0;
+                        fg_gpu_ms_sum_ = 0.0;
+                    }
+                };
+
+                const auto wait_ns_unlocked = [&](std::uint64_t wait_ns) -> bool {
+                    if (wait_ns < 500'000ULL) return !Presenter::Get().HasPending();
+                    queue.unlock();
+                    guard.unlock();
+                    const bool keep_waiting = Presenter::Get().WaitUnlessPending(wait_ns);
+                    guard.lock();
+                    queue.lock();
+                    return keep_waiting && !closing_.load(std::memory_order_acquire) && swapchain_ != nullptr &&
+                           drawable.texture->IsLive();
+                };
+
+                const auto wait_pacing_ns = [&](std::uint64_t wait_ns) -> bool {
+                    if (wait_ns < 500'000ULL) return !closing_.load(std::memory_order_acquire);
+                    queue.unlock();
+                    guard.unlock();
+                    {
+                        std::unique_lock close_lk(close_lock_);
+                        close_cv_.wait_for(close_lk, std::chrono::nanoseconds(wait_ns),
+                                           [&] { return closing_.load(std::memory_order_acquire); });
+                    }
+                    guard.lock();
+                    queue.lock();
+                    return !closing_.load(std::memory_order_acquire) && swapchain_ != nullptr &&
+                           drawable.texture->IsLive();
+                };
+
+                const bool had_prev = framegen_->has_prev();
+
+                if (mode == Hd530Mods::FgMode::kSpaceWarp) {
+                    // Zero-latency extrapolation: present REAL frame N immediately (0 ms delay)!
+                    Result<upscale::FrameGenOutput> fg_out =
+                        framegen_->Process(frame, std::nullopt, fg_in, scene_cut, 0.5F, /*compute_flow=*/true);
+                    if (!fg_out) {
+                        std::fprintf(stderr, "[nightcap-mod] Nightcap-FG off: %s\n", fg_out.error().message.c_str());
+                        framegen_.reset();
+                        framegen_failed_ = true;
+                        return swapchain_->Present(frame);
+                    }
+                    frame.rendered = fg_out->real_ready;
+                    const Result<void> real_shown = swapchain_->Present(frame);
+                    fg_mouse::ResetLiveDelta();
+
+                    bool sw_gen = false;
+                    bool sw_acq_miss = false;
+                    if (had_prev && !scene_cut) {
+                        const std::uint64_t elapsed_ns = graphics::SteadyNowNs() - now_ns;
+                        const std::uint64_t target_half_ns = std::clamp<std::uint64_t>(
+                            static_cast<std::uint64_t>(fg_ema_interval_ns_ * 0.48), 2'000'000ULL, 15'000'000ULL);
+                        const std::uint64_t wait_ns =
+                            target_half_ns > elapsed_ns ? target_half_ns - elapsed_ns : 0ULL;
+                        if (wait_ns_unlocked(wait_ns) && !Presenter::Get().HasPending()) {
+                            const auto [live_dx, live_dy] = fg_mouse::TakeLiveDelta();
+                            const std::array<float, 2> mouse_mv =
+                                fg_mouse_calibrated_
+                                    ? std::array<float, 2>{std::clamp(live_dx * fg_uv_per_mouse_x_, -0.10F, 0.10F),
+                                                           std::clamp(live_dy * fg_uv_per_mouse_y_, -0.10F, 0.10F)}
+                                    : std::array<float, 2>{0.0F, 0.0F};
+                            Result<std::optional<graphics::VulkanSwapchain::Frame>> extra =
+                                swapchain_->TryAcquireSameGeneration();
+                            if (extra && *extra) {
+                                Result<upscale::FrameGenOutput> ex_out =
+                                    framegen_->SynthesizeExtra(**extra, 0.5F, /*extrapolate=*/true, mouse_mv);
+                                if (ex_out && ex_out->generated) {
+                                    swapchain_->NoteWaited((*extra)->acquired, ex_out->timeline,
+                                                           ex_out->timeline_value, ex_out->timeline_owner);
+                                    (*extra)->rendered = ex_out->fg_ready;
+                                    (void)swapchain_->Present(**extra);
+                                    sw_gen = true;
+                                }
+                            } else {
+                                sw_acq_miss = true;
+                            }
+                        }
+                    }
+                    record_fg_stats(sw_gen, sw_acq_miss);
+                    return real_shown;
+                }
+
+                // Mode A ("dlss"), Adaptive 3x ("3x"), or Auto-60 1x/2x/3x/4x ("4x").
+                int mult = 2;
+                if (mode == Hd530Mods::FgMode::kAuto4x) {
+                    if (fg_ema_interval_ns_ <= 18'200'000.0) mult = 1;       // >= 55 real FPS
+                    else if (fg_ema_interval_ns_ <= 33'300'000.0) mult = 2;  // 30-55 real FPS
+                    else if (fg_ema_interval_ns_ <= 50'000'000.0) mult = 3;  // 20-30 real FPS
+                    else mult = 4;                                           // < 20 real FPS
+                } else if (mode == Hd530Mods::FgMode::kMulti3x) {
+                    if (fg_ema_interval_ns_ <= 17'200'000.0) mult = 1;
+                    else if (fg_ema_interval_ns_ > 27'500'000.0) mult = 3;
+                    else mult = 2;
+                }
+                const bool want_sleep = mult <= 1;
+                const float first_alpha = want_sleep ? 0.5F : (1.0F / static_cast<float>(mult));
+
+                std::optional<graphics::VulkanSwapchain::Frame> fg_frame;
+                if (!want_sleep && had_prev && !scene_cut) {
+                    Result<std::optional<graphics::VulkanSwapchain::Frame>> extra =
+                        swapchain_->TryAcquireSameGeneration();
+                    if (extra) fg_frame = *extra;
+                }
+                Result<upscale::FrameGenOutput> fg_out =
+                    framegen_->Process(frame, fg_frame, fg_in, scene_cut, first_alpha, /*compute_flow=*/false);
+                if (!fg_out) {
+                    std::fprintf(stderr, "[nightcap-mod] Nightcap-FG off: %s\n", fg_out.error().message.c_str());
+                    framegen_.reset();
+                    framegen_failed_ = true;
+                } else {
+                    frame.rendered = fg_out->real_ready;
+                    std::uint64_t gen_this_frame = fg_out->generated ? 1ULL : 0ULL;
+                    const bool acq_miss = !want_sleep && had_prev && !scene_cut && !fg_frame.has_value();
+
+                    if (fg_out->generated && fg_frame) {
+                        swapchain_->NoteWaited(fg_frame->acquired, fg_out->timeline, fg_out->timeline_value,
+                                               fg_out->timeline_owner);
+                        fg_frame->rendered = fg_out->fg_ready;
+                        (void)swapchain_->Present(*fg_frame);
+
+                        const std::uint64_t step_ns = std::clamp<std::uint64_t>(
+                            static_cast<std::uint64_t>(fg_ema_interval_ns_ * (0.96 / static_cast<double>(mult))),
+                            2'000'000ULL, 15'000'000ULL);
+                        const std::uint64_t elapsed_ns = graphics::SteadyNowNs() - now_ns;
+                        if (mult == 2) {
+                            const std::uint64_t target_ns = std::clamp<std::uint64_t>(
+                                static_cast<std::uint64_t>(fg_ema_interval_ns_ * 0.45), 3'000'000ULL, 10'000'000ULL);
+                            const std::uint64_t first_wait_ns =
+                                target_ns > elapsed_ns ? target_ns - elapsed_ns : 0ULL;
+                            if (!wait_pacing_ns(first_wait_ns)) return {};
+                        } else {
+                            const std::uint64_t first_wait_ns = step_ns > elapsed_ns ? step_ns - elapsed_ns : 0ULL;
+                            if (!wait_ns_unlocked(first_wait_ns)) return {};
+                        }
+
+                        for (int k = 2; k < mult; ++k) {
+                            if (Presenter::Get().HasPending()) break;
+                            Result<std::optional<graphics::VulkanSwapchain::Frame>> extra_k =
+                                swapchain_->TryAcquireSameGeneration();
+                            if (extra_k && *extra_k) {
+                                const float alpha_k = static_cast<float>(k) / static_cast<float>(mult);
+                                Result<upscale::FrameGenOutput> ex_k =
+                                    framegen_->SynthesizeExtra(**extra_k, alpha_k, /*extrapolate=*/false,
+                                                               {0.0F, 0.0F});
+                                if (ex_k && ex_k->generated) {
+                                    swapchain_->NoteWaited((*extra_k)->acquired, ex_k->timeline, ex_k->timeline_value,
+                                                           ex_k->timeline_owner);
+                                    (*extra_k)->rendered = ex_k->fg_ready;
+                                    (void)swapchain_->Present(**extra_k);
+                                    ++gen_this_frame;
+                                    ++fg_gen_count_;
+                                }
+                            }
+                            if (!wait_ns_unlocked(step_ns)) return {};
+                        }
+                    }
+                    record_fg_stats(gen_this_frame > 0, acq_miss);
+                }
+            }
         }
     }
     return swapchain_->Present(frame);

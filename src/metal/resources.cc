@@ -6,6 +6,7 @@
 #include "buffer_recycler.h"
 #include "buffer_twin.h"
 #include "freer.h"
+#include "hd530_mods.h"
 #include "host_memory.h"
 #include "render_scale.h"
 #include "scene_upscale.h"
@@ -18,6 +19,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -96,6 +99,33 @@ Result<std::shared_ptr<Device>> Device::Create() {
     out->twins_ = std::make_unique<TwinBook>(TwinBudget(out->capabilities_));
     out->freer_ = std::make_unique<Freer>();
     out->host_backed_ = CanImportHostPages(*vulkan);
+    if (GetHd530Mods().pipeline_cache) {
+        std::vector<std::byte> initial;
+        std::filesystem::path cache_path;
+        if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] == '/') {
+            cache_path = std::filesystem::path(xdg) / "nightcap" / "vk-pipeline-cache.bin";
+        } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+            cache_path = std::filesystem::path(home) / ".cache" / "nightcap" / "vk-pipeline-cache.bin";
+        }
+        if (!cache_path.empty()) {
+            std::ifstream in(cache_path, std::ios::binary | std::ios::ate);
+            if (in) {
+                const auto len = in.tellg();
+                if (len > 0 && len <= 128 * 1024 * 1024) {
+                    initial.resize(static_cast<std::size_t>(len));
+                    in.seekg(0);
+                    if (!in.read(reinterpret_cast<char*>(initial.data()), len)) initial.clear();
+                }
+            }
+        }
+        VkPipelineCacheCreateInfo cache_info{};
+        cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        cache_info.initialDataSize = initial.size();
+        cache_info.pInitialData = initial.empty() ? nullptr : initial.data();
+        if (vkCreatePipelineCache(vulkan->device(), &cache_info, nullptr, &out->pipeline_cache_) == VK_SUCCESS) {
+            std::fprintf(stderr, "[nightcap-mod] VkPipelineCache loaded (%zu KiB)\n", initial.size() / 1024);
+        }
+    }
     out->vulkan_ = std::move(vulkan);
     out->upscaler_ = std::make_unique<SceneUpscaler>(*out);
     static std::once_flag registered;
@@ -121,6 +151,36 @@ Result<std::shared_ptr<Device>> Device::Create() {
 Device::~Device() {
     // Queued frees use the recycler and the allocator.
     if (freer_ != nullptr) freer_->Stop();
+    upscaler_.reset();
+    if (pipeline_cache_ != VK_NULL_HANDLE && vulkan_ != nullptr) {
+        std::size_t size = 0;
+        if (vkGetPipelineCacheData(vulkan_->device(), pipeline_cache_, &size, nullptr) == VK_SUCCESS && size > 0 &&
+            size <= 128 * 1024 * 1024) {
+            std::vector<std::byte> data(size);
+            if (vkGetPipelineCacheData(vulkan_->device(), pipeline_cache_, &size, data.data()) == VK_SUCCESS) {
+                std::filesystem::path cache_path;
+                if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] == '/') {
+                    cache_path = std::filesystem::path(xdg) / "nightcap" / "vk-pipeline-cache.bin";
+                } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
+                    cache_path = std::filesystem::path(home) / ".cache" / "nightcap" / "vk-pipeline-cache.bin";
+                }
+                if (!cache_path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(cache_path.parent_path(), ec);
+                    const std::filesystem::path tmp = cache_path.string() + ".tmp";
+                    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                    if (out) {
+                        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(size));
+                        out.close();
+                        std::filesystem::rename(tmp, cache_path, ec);
+                        std::fprintf(stderr, "[nightcap-mod] VkPipelineCache saved (%zu KiB)\n", size / 1024);
+                    }
+                }
+            }
+        }
+        vkDestroyPipelineCache(vulkan_->device(), pipeline_cache_, nullptr);
+        pipeline_cache_ = VK_NULL_HANDLE;
+    }
     {
         const std::lock_guard guard(g_recyclers_lock);
         std::erase(LiveRecyclers(), recycler_.get());

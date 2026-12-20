@@ -22,6 +22,10 @@
 
 struct SDL_Window;
 
+namespace nightcap::upscale {
+class FrameGen;
+}
+
 namespace nightcap::metal {
 
 // CAMetalLayer's drawables: a window's swapchain images as textures.
@@ -82,9 +86,28 @@ private:
     std::unique_ptr<graphics::VulkanSwapchain> swapchain_;
     std::unique_ptr<graphics::OverlayCompositor> overlay_;
     std::unique_ptr<graphics::PresentScaler> scaler_;
+    std::unique_ptr<upscale::FrameGen> framegen_;
     SDL_Window* window_ = nullptr;
     bool overlay_failed_ = false;
     bool scaler_failed_ = false;
+    bool framegen_failed_ = false;
+    std::uint64_t fg_generation_ = 0;
+    std::uint64_t fg_last_real_ns_ = 0;
+    double fg_ema_interval_ns_ = 25'000'000.0;
+    std::uint64_t fg_win_start_ns_ = 0;
+    std::uint64_t fg_real_count_ = 0;
+    std::uint64_t fg_gen_count_ = 0;
+    std::uint64_t fg_skip_acq_ = 0;
+    std::uint64_t fg_skip_cut_ = 0;
+    double fg_gpu_ms_sum_ = 0.0;
+    std::uint64_t fg_gpu_samples_ = 0;
+    float fg_uv_per_mouse_x_ = 0.0005F;
+    float fg_uv_per_mouse_y_ = 0.0005F;
+    bool fg_mouse_calibrated_ = false;
+    bool fg_logged_split_ = false;
+    std::atomic<bool> closing_{false};
+    std::mutex close_lock_;
+    std::condition_variable close_cv_;
 
     std::mutex held_lock_;
     std::condition_variable held_changed_;

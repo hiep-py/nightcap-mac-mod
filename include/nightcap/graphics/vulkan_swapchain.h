@@ -82,6 +82,8 @@ public:
 
     // Empty while no image can be had. Every frame returned must be presented.
     Result<std::optional<Frame>> Acquire(std::uint64_t timeout_ns = kAcquireTimeoutNs);
+    // Non-blocking acquire on the current swapchain generation only; never rebuilds.
+    Result<std::optional<Frame>> TryAcquireSameGeneration();
     Result<void> Present(const Frame& frame);
     // The submit that waits on a frame's `acquired` semaphore signals `value`
     // on `timeline`. Acquire reuses the semaphore only once that is reached.
@@ -131,6 +133,8 @@ private:
     // semaphore has finished, so the spare waits for that submit first.
     std::vector<VkSemaphore> acquire_semaphores_;
     VkSemaphore spare_acquire_ = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> extra_spares_;
+    std::size_t extra_spare_next_ = 0;
     struct Waited {
         VkSemaphore acquired = VK_NULL_HANDLE;
         VkSemaphore timeline = VK_NULL_HANDLE;

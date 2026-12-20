@@ -5,8 +5,6 @@ name: Roblox client check
 # Checks each new Roblox Mac client the day it ships: whether every client patch still finds its code,
 # and whether it imports anything the current default build doesn't. Opens one issue per new build.
 on:
-  schedule:
-    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:

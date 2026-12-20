@@ -203,6 +203,9 @@ private:
     // put back after the draw, or null. Sends the draw's state again whenever
     // it stopped rendering, the swap failed or not.
     Result<std::shared_ptr<Texture>> UpscaleScene(VkCommandBuffer commands, Primitive primitive);
+    // After the upscaled 3D scene draw onto the drawable: copies the pure 3D frame (0% UI)
+    // and publishes the full Nightcap-FG v2 scene packet (camera + depth + pure3d).
+    Result<void> CapturePure3dScene(VkCommandBuffer commands);
     // Before PrepareDraw: copies the 3D scene for the upscaler's reactive mask at its
     // first see-through draw.
     Result<void> CaptureSolidScene();

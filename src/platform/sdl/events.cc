@@ -5,6 +5,7 @@
 
 #include <optional>
 
+#include "nightcap/base/fg_mouse.h"
 #include "nightcap/platform/sdl_events.h"
 
 namespace nightcap::platform {
@@ -66,6 +67,8 @@ Payload FromMouse(const SDL_Event& event, bool relative) {
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION: {
         const SDL_MouseMotionEvent& motion = event.motion;
+        const bool camera_drag = relative || ((motion.state & SDL_BUTTON_RMASK) != 0);
+        nightcap::fg_mouse::AddDelta(motion.xrel, motion.yrel, camera_drag);
         return MouseMotionEvent{
             .x = motion.x,
             .y = motion.y,

@@ -1,0 +1,47 @@
+// Copyright 2026 nightcap-mac-mod
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// Nightcap-FG v2: Downsample reverse-Z scene depth (nearest surface = max)
+// to 1/4-display-res conventional device depth (0 near, 1 far).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef MULTISAMPLED
+layout(binding = 0) uniform sampler2DMS scene_depth;
+#else
+layout(binding = 0) uniform sampler2D scene_depth;
+#endif
+
+layout(binding = 1, r32f) uniform writeonly image2D dst_depth;
+
+layout(push_constant) uniform Params {
+  uvec2 render_size;
+  uvec2 dst_size;
+} pc;
+
+float FetchNearest(ivec2 at, ivec2 last) {
+  const ivec2 p = clamp(at, ivec2(0), last);
+#ifdef MULTISAMPLED
+  const int samples = textureSamples(scene_depth);
+  float nearest = texelFetch(scene_depth, p, 0).r;
+  for (int i = 1; i < samples; ++i) {
+    nearest = max(nearest, texelFetch(scene_depth, p, i).r);
+  }
+  return nearest;
+#else
+  return texelFetch(scene_depth, p, 0).r;
+#endif
+}
+
+void main() {
+  const uvec2 pix = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(pix, pc.dst_size))) return;
+  const ivec2 last = ivec2(pc.render_size) - 1;
+  const ivec2 base = ivec2((vec2(pix) + 0.5) * vec2(pc.render_size) / vec2(pc.dst_size));
+  float nearest = FetchNearest(base, last);
+  nearest = max(nearest, texelFetch(scene_depth, clamp(base + ivec2(1, 0), ivec2(0), last), 0).r);
+  nearest = max(nearest, texelFetch(scene_depth, clamp(base + ivec2(0, 1), ivec2(0), last), 0).r);
+  nearest = max(nearest, texelFetch(scene_depth, clamp(base + ivec2(1, 1), ivec2(0), last), 0).r);
+  imageStore(dst_depth, ivec2(pix), vec4(1.0 - nearest));
+}

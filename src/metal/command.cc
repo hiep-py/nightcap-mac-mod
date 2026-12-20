@@ -16,6 +16,7 @@
 #include "buffer_twin.h"
 #include "command_state.h"
 #include "gpu_timing.h"
+#include "hd530_mods.h"
 #include "nightcap/perf/trace.h"
 #include "nightcap/graphics/pacing.h"
 #include "nightcap/graphics/vulkan_present_mode.h"
@@ -385,6 +386,32 @@ Result<void> CommandBuffer::BeginRenderPass(const RenderPass& pass) {
     const VkCommandBuffer commands = state_->submission.recording.commands;
     PassState& recorded = *state_->pass_state;
     recorded = {};
+    if (const int rate = GetHd530Mods().shadow_rate;
+        rate > 1 && pass.depth.texture != nullptr &&
+        (pass.stencil.texture == nullptr || pass.stencil.texture == pass.depth.texture)) {
+        bool has_color = false;
+        for (const Attachment& a : pass.colors) has_color = has_color || (a.texture != nullptr);
+        if (!has_color) {
+            Texture& dtex = *pass.depth.texture;
+            const TextureDescriptor& td = dtex.descriptor();
+            const bool is_shadow =
+                td.storage == StorageMode::kPrivate && td.mip_levels == 1 &&
+                dtex.asked().width == dtex.asked().height && dtex.asked().width >= 1024 &&
+                (dtex.format().aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                (dtex.format().aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0;
+            if (is_shadow && state_->LayoutOf(dtex) != VK_IMAGE_LAYOUT_UNDEFINED &&
+                (ShadowFrameCounter() % static_cast<std::uint64_t>(rate)) != 0) {
+                static std::atomic<bool> told_shadow_cache{false};
+                if (!told_shadow_cache.exchange(true)) {
+                    std::fprintf(stderr, "[nightcap-mod] Half-Rate Shadow Caching active (1/%d frames)\n", rate);
+                }
+                recorded.skip_pass = true;
+                state_->scene = {};
+                state_->in_pass = true;
+                return {};
+            }
+        }
+    }
     VkExtent2D area{UINT32_MAX, UINT32_MAX};
     VkExtent2D asked{UINT32_MAX, UINT32_MAX};
     bool any = false;
@@ -541,6 +568,10 @@ void CommandBuffer::EndRenderPass() {
         return;
     }
     PassState& pass = *state_->pass_state;
+    if (pass.skip_pass) {
+        pass.skip_pass = false;
+        return;
+    }
     if (!pass.rendering && !state_->broken) {
         const Result<void> cleared = state_->BeginRendering();
         if (!cleared) state_->broken = true;

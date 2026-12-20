@@ -1,0 +1,91 @@
+// Copyright 2026 nightcap-mac-mod
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// Nightcap-FG v3.5 Pass 3: Depth-aware bilateral motion smoother.
+// Blocks velocity bleeding across depth silhouettes so characters never smear
+// onto the background or vice versa.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D raw_mv;
+layout(binding = 1, rgba16f) uniform writeonly image2D smooth_mv;
+layout(binding = 2) uniform sampler2D curr_depth;
+
+layout(push_constant) uniform Params {
+  uvec2 luma_size;
+  uint has_depth;
+} pc;
+
+void main() {
+  const uvec2 pix = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(pix, pc.luma_size))) return;
+  const ivec2 last = ivec2(pc.luma_size) - 1;
+  const ivec2 at = ivec2(pix);
+  const vec2 inv_size = 1.0 / vec2(pc.luma_size);
+
+  float z_center = 1.0;
+  if (pc.has_depth != 0u) {
+    z_center = textureLod(curr_depth, (vec2(at) + 0.5) * inv_size, 0.0).r;
+  }
+
+  vec2 v[9];
+  float c[9];
+  float zw[9];
+  vec2 wsum = vec2(0.0);
+  float wtotal = 0.0;
+  int idx = 0;
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      const ivec2 q = clamp(at + ivec2(dx, dy), ivec2(0), last);
+      const vec3 s = texelFetch(raw_mv, q, 0).rgb;
+      v[idx] = s.xy;
+      c[idx] = s.z;
+      float depth_w = 1.0;
+      if (pc.has_depth != 0u) {
+        const float z_i = textureLod(curr_depth, (vec2(q) + 0.5) * inv_size, 0.0).r;
+        depth_w = exp(-abs(z_i - z_center) * 450.0);
+      }
+      zw[idx] = depth_w;
+      const float w = (0.1 + s.z) * depth_w;
+      wsum += s.xy * w;
+      wtotal += w;
+      ++idx;
+    }
+  }
+
+  const vec2 mean = wsum / max(wtotal, 1.0e-5);
+  int out0 = 0;
+  int out1 = 1;
+  float d0 = dot(v[0] - mean, v[0] - mean);
+  float d1 = dot(v[1] - mean, v[1] - mean);
+  if (d1 > d0) {
+    const int ti = out0; out0 = out1; out1 = ti;
+    const float td = d0; d0 = d1; d1 = td;
+  }
+  for (int i = 2; i < 9; ++i) {
+    const float d = dot(v[i] - mean, v[i] - mean);
+    if (d > d0) {
+      d1 = d0; out1 = out0;
+      d0 = d;  out0 = i;
+    } else if (d > d1) {
+      d1 = d;  out1 = i;
+    }
+  }
+
+  vec2 filtered_mv = vec2(0.0);
+  float filtered_w = 0.0;
+  float filtered_conf = 0.0;
+  float conf_w = 0.0;
+  for (int i = 0; i < 9; ++i) {
+    if (i != out0 && i != out1) {
+      const float w = (0.1 + c[i]) * zw[i];
+      filtered_mv += v[i] * w;
+      filtered_w += w;
+      filtered_conf += c[i] * zw[i];
+      conf_w += zw[i];
+    }
+  }
+  imageStore(smooth_mv, at,
+             vec4(filtered_mv / max(filtered_w, 1.0e-5), filtered_conf / max(conf_w, 1.0e-5), 0.0));
+}

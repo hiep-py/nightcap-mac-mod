@@ -93,6 +93,7 @@ struct PassState {
     VkExtent2D asked{};
     std::vector<const Texture*> targets;
     bool rendering = false;
+    bool skip_pass = false;
     TextureReads reads;
 };
 

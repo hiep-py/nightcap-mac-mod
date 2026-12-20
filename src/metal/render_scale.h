@@ -37,6 +37,9 @@ ScaledTarget FitTarget(const TextureDescriptor& descriptor, VkExtent2D screen, i
 
 std::optional<VkExtent2D> ScaledTargetSize(const TextureDescriptor& descriptor);
 
+// Current scene render scale percentage (1..100).
+int SceneRenderScale();
+
 // `region` in the client's units, as texels of the image `texture` made:
 // outward, clamped to the level.
 TextureRegion MadeRegion(const Texture& texture, TextureRegion region);

@@ -3,7 +3,23 @@
 
 #include "translator.h"
 
+#include <cstdlib>
+#include <string_view>
+
 namespace nightcap::air {
+namespace {
+
+bool FastMathEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NIGHTCAP_MOD_FASTMATH");
+        if (v == nullptr) return false;
+        const std::string_view sv(v);
+        return sv == "1" || sv == "true" || sv == "on";
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 void Translator::Instruction(LLVMValueRef instruction) {
     const LLVMTypeRef type = LLVMTypeOf(instruction);
@@ -149,6 +165,7 @@ Spirv::Id Translator::Compare(LLVMValueRef instruction) {
             const Id b_nan = spirv_.Value(spv::Op::OpIsNan, type, {b});
             return emit(spv::Op::OpLogicalOr, a_nan, b_nan);
         };
+        const bool fast_ord = FastMathEnabled() && entry_.reflection.stage == Stage::kFragment;
         switch (LLVMGetFCmpPredicate(instruction)) {
         case LLVMRealOEQ: return emit(spv::Op::OpFOrdEqual, a, b);
         case LLVMRealOGT: return emit(spv::Op::OpFOrdGreaterThan, a, b);
@@ -156,12 +173,14 @@ Spirv::Id Translator::Compare(LLVMValueRef instruction) {
         case LLVMRealOLT: return emit(spv::Op::OpFOrdLessThan, a, b);
         case LLVMRealOLE: return emit(spv::Op::OpFOrdLessThanEqual, a, b);
         case LLVMRealONE: return emit(spv::Op::OpFOrdNotEqual, a, b);
-        case LLVMRealUEQ: return emit(spv::Op::OpFUnordEqual, a, b);
-        case LLVMRealUGT: return emit(spv::Op::OpFUnordGreaterThan, a, b);
-        case LLVMRealUGE: return emit(spv::Op::OpFUnordGreaterThanEqual, a, b);
-        case LLVMRealULT: return emit(spv::Op::OpFUnordLessThan, a, b);
-        case LLVMRealULE: return emit(spv::Op::OpFUnordLessThanEqual, a, b);
-        case LLVMRealUNE: return emit(spv::Op::OpFUnordNotEqual, a, b);
+        case LLVMRealUEQ: return emit(fast_ord ? spv::Op::OpFOrdEqual : spv::Op::OpFUnordEqual, a, b);
+        case LLVMRealUGT: return emit(fast_ord ? spv::Op::OpFOrdGreaterThan : spv::Op::OpFUnordGreaterThan, a, b);
+        case LLVMRealUGE:
+            return emit(fast_ord ? spv::Op::OpFOrdGreaterThanEqual : spv::Op::OpFUnordGreaterThanEqual, a, b);
+        case LLVMRealULT: return emit(fast_ord ? spv::Op::OpFOrdLessThan : spv::Op::OpFUnordLessThan, a, b);
+        case LLVMRealULE:
+            return emit(fast_ord ? spv::Op::OpFOrdLessThanEqual : spv::Op::OpFUnordLessThanEqual, a, b);
+        case LLVMRealUNE: return emit(fast_ord ? spv::Op::OpFOrdNotEqual : spv::Op::OpFUnordNotEqual, a, b);
         case LLVMRealUNO: return unordered();
         case LLVMRealORD: return spirv_.Value(spv::Op::OpLogicalNot, type, {unordered()});
         case LLVMRealPredicateTrue: return spirv_.Splat(type, spirv_.ConstantBool(true), shape.count);

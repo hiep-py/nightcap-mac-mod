@@ -165,7 +165,8 @@ Result<void> Upscaler::Record(VkCommandBuffer commands, const SceneInputs& input
 Result<void> Upscaler::Draw(VkCommandBuffer commands, const DrawTarget& target, const VkViewport& viewport,
                             const VkRect2D& scissor) {
     if (!valid_) return fail(std::string(name()) + " has nothing to draw yet");
-    return sharpener_->Draw(commands, Shown(), VK_IMAGE_LAYOUT_GENERAL, display_, target, viewport, scissor);
+    return sharpener_->Draw(commands, Shown(), VK_IMAGE_LAYOUT_GENERAL, display_, target, viewport, scissor,
+                            depth_[depth_at_ ^ 1].view, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 }  // namespace nightcap::upscale

@@ -20,6 +20,7 @@
 #include "bindings.h"
 #include "ao_scale.h"
 #include "bloom_scale.h"
+#include "hd530_mods.h"
 #include "nightcap/air/metallib.h"
 #include "nightcap/metal/pipeline.h"
 #include "nightcap/metal/shader.h"
@@ -54,6 +55,53 @@ constexpr std::string_view kAoStepShaders[] = {
     "SSAOBlurYFS",
     "DilateTemporalFS"};
 std::vector<std::uint64_t> g_ao_step_fingerprints;
+// Pure AO fragment shaders (excludes GenNormals* so non-AO lighting/SSR stays untouched).
+constexpr std::string_view kAoSkipShaders[] = {
+    "HBAODepthDownFS",
+    "HbaoFS",
+    "HbaoNormalBiasFS",
+    "HbaoCompositFS",
+    "HbaoCompositClippedFS",
+    "SSAODepthDownFS",
+    "SSAOFS",
+    "SSAOBlurXFS",
+    "SSAOBlurYFS",
+    "DilateTemporalFS"};
+std::vector<std::uint64_t> g_ao_skip_fingerprints;
+constexpr std::string_view kSunRaysSkipShaders[] = {
+    "SunRays6FS",
+    "SunRays9FS",
+    "SunRays12FS"};
+std::vector<std::uint64_t> g_sunrays_skip_fingerprints;
+constexpr std::string_view kCloudsSkipShaders[] = {
+    "CloudsDist2dFS",
+    "CloudsDistFS",
+    "CloudsClearToSkyColorFS",
+    "CloudsReprojectFilterFS",
+    "CloudsCompLateCullFS",
+    "CloudsCompSingleTapFS",
+    "CloudsCompFS",
+    "CloudsWind2dFS",
+    "CloudsCompLateCullSingleTapFS",
+    "CloudsBsmFS",
+    "CloudsWindFS"};
+std::vector<std::uint64_t> g_clouds_skip_fingerprints;
+constexpr std::string_view kDofSkipShaders[] = {
+    "DOFDownSampleColor2xFS",
+    "DOFDownSampleCoCAvg4xFS",
+    "DOFDownSampleCoCMin4xFS",
+    "DOFDownSampleAndMaskFarFieldColorHorizontal2xFS",
+    "DOFDownSampleCoCExtractAlphaMax4xFS",
+    "DOFDownSampleAndComputeFarCoCHorizontal4xFS",
+    "DOFDownSampleAndMaskNearFieldColorHorizontal2xFS",
+    "DOFDownSampleAndMaskNearFieldColorHorizontal4xFS",
+    "DOFEdgeFattenFS",
+    "DOFFullscreenFarFieldCoCFS",
+    "DOFDownSampleCoCMax4xFS",
+    "DOFResolveNearFS",
+    "DOFResolveFarFS",
+    "DOFFullscreenNearFieldCoCFS"};
+std::vector<std::uint64_t> g_dof_skip_fingerprints;
 std::mutex g_ao_lock;
 // What ScaleAoSteps wrote, by address, under g_ao_lock.
 std::unordered_map<const std::byte*, float> g_ao_written;
@@ -109,6 +157,34 @@ std::uint32_t Halve(std::uint32_t made_screen, std::uint32_t halvings) {
 }
 
 ScaledTarget FitTarget(const TextureDescriptor& d, VkExtent2D screen, int percent) {
+    // Mod 4: Shadow map scaling for square private depth-only render targets.
+    if (const int shadow_scale = GetHd530Mods().shadow_scale; shadow_scale < 100) {
+        const bool shadow_type = (d.type == TextureType::k2D && d.array_length == 1) ||
+                                 (d.type == TextureType::k2DArray && d.array_length <= 8);
+        if (shadow_type && (d.usage & kTextureUsageRenderTarget) != 0 && d.mip_levels == 1 &&
+            d.storage == StorageMode::kPrivate && d.width == d.height && d.width >= 1024) {
+            if (const std::optional<PixelFormat> fmt = FindPixelFormat(d.pixel_format);
+                fmt && (fmt->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                (fmt->aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+                const std::uint32_t raw = Scale(d.width, shadow_scale);
+                const std::uint32_t aligned = std::clamp<std::uint32_t>((raw + 32) / 64 * 64, 256, d.width);
+                if (aligned < d.width) {
+                    static std::mutex shadow_log_lock;
+                    static std::vector<std::uint32_t> logged_sizes;
+                    {
+                        const std::lock_guard guard(shadow_log_lock);
+                        const std::uint32_t key = (d.width << 8) | d.array_length;
+                        if (std::ranges::find(logged_sizes, key) == logged_sizes.end()) {
+                            logged_sizes.push_back(key);
+                            std::fprintf(stderr, "[nightcap-mod] shadow map %ux%u (layers=%u) scaled to %ux%u\n",
+                                         d.width, d.height, d.array_length, aligned, aligned);
+                        }
+                    }
+                    return {TargetFit::kScaled, {aligned, aligned}};
+                }
+            }
+        }
+    }
     if (percent <= 0 || percent >= 100 || screen.width == 0 || screen.height == 0) return {};
     if (d.type != TextureType::k2D && d.type != TextureType::k2DMultisample) return {};
     if ((d.usage & kTextureUsageRenderTarget) == 0 || d.mip_levels != 1 || d.array_length != 1) return {};
@@ -188,7 +264,29 @@ void LoadScaledShaders(const std::filesystem::path& pack) {
     };
     g_ao_fingerprints = load(kAoShaders, air::Stage::kKernel, "AO");
     g_ao_step_fingerprints = load(kAoStepShaders, air::Stage::kFragment, "AO");
+    g_ao_skip_fingerprints = load(kAoSkipShaders, air::Stage::kFragment, "AO-skip");
+    g_sunrays_skip_fingerprints = load(kSunRaysSkipShaders, air::Stage::kFragment, "SunRays-skip");
+    g_clouds_skip_fingerprints = load(kCloudsSkipShaders, air::Stage::kFragment, "Clouds-skip");
+    g_dof_skip_fingerprints = load(kDofSkipShaders, air::Stage::kFragment, "DoF-skip");
     if (!data.empty()) munmap(const_cast<std::byte*>(data.data()), data.size());
+}
+
+std::uint8_t SkipFlagsForShader(const Function& fragment) {
+    const std::uint64_t fp = fragment.Fingerprint();
+    std::uint8_t flags = kSkipNone;
+    if (!g_ao_skip_fingerprints.empty() && std::ranges::binary_search(g_ao_skip_fingerprints, fp)) {
+        flags |= kSkipAo;
+    }
+    if (!g_sunrays_skip_fingerprints.empty() && std::ranges::binary_search(g_sunrays_skip_fingerprints, fp)) {
+        flags |= kSkipSunRays;
+    }
+    if (!g_clouds_skip_fingerprints.empty() && std::ranges::binary_search(g_clouds_skip_fingerprints, fp)) {
+        flags |= kSkipClouds;
+    }
+    if (!g_dof_skip_fingerprints.empty() && std::ranges::binary_search(g_dof_skip_fingerprints, fp)) {
+        flags |= kSkipDof;
+    }
+    return flags;
 }
 
 std::optional<std::uint32_t> AoStepsSlot(const Function& fragment, const air::EntryPoint& entry) {
@@ -304,6 +402,8 @@ std::array<std::uint32_t, 3> ScaledGroups(const std::array<std::uint32_t, 3>& gr
         fit(groups[0], threads_per_group[0], asked.width, made.width),
         fit(groups[1], threads_per_group[1], asked.height, made.height), groups[2]};
 }
+
+int SceneRenderScale() { return g_percent.load(std::memory_order_relaxed); }
 
 void SetSceneRenderScale(int percent) { g_percent.store(std::clamp(percent, 1, 100), std::memory_order_relaxed); }
 

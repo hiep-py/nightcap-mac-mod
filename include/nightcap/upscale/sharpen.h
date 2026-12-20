@@ -41,7 +41,9 @@ public:
     // `layout` and readable by fragment shaders; the caller re-sends its own
     // state after.
     Result<void> Draw(VkCommandBuffer commands, VkImageView picture, VkImageLayout layout, VkExtent2D used,
-                      const DrawTarget& target, const VkViewport& viewport, const VkRect2D& scissor);
+                      const DrawTarget& target, const VkViewport& viewport, const VkRect2D& scissor,
+                      VkImageView depth = VK_NULL_HANDLE, VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+                      bool spatial_upscale = false);
 
 private:
     struct Pipeline {

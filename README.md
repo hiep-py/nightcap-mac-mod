@@ -1,238 +1,308 @@
 <div align="center">
   <img src="assets/logo.svg" alt="Nightcap logo" width="128">
-  <h1 style="margin-top: 5px;">
-    Nightcap
-    <br>
-    <a href="https://github.com/CoderDayton/nightcap-mac/actions/workflows/ci.yml"><img src="https://github.com/CoderDayton/nightcap-mac/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <h1>Nightcap Mac — Performance &amp; FrameGen Mod</h1>
+  <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
-    <a href="https://github.com/CoderDayton/nightcap-mac/stargazers"><img src="https://img.shields.io/github/stars/CoderDayton/nightcap-mac?style=flat&logo=github" alt="Stars"></a>
-    <a href="https://discord.gg/DbAUG9hBFU"><img alt="Discord" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FDbAUG9hBFU%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&label=Discord&logo=discord&logoColor=white&color=5865F2&suffix=%20members"></a>
-  </h1>
+    <img src="https://img.shields.io/badge/Vulkan-1.3-AC162C?logo=vulkan&logoColor=white" alt="Vulkan 1.3">
+    <a href="https://github.com/CoderDayton/nightcap-mac"><img src="https://img.shields.io/badge/based%20on-CoderDayton%2Fnightcap--mac-24292f?logo=github" alt="Based on CoderDayton/nightcap-mac"></a>
+  </p>
+  <p>
+    <a href="#benchmarks">Benchmarks</a> ·
+    <a href="#whats-new-in-this-mod">Features</a> ·
+    <a href="#build--install">Build</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#environment-variable-reference">Env Vars</a> ·
+    <a href="#upstream-docs">Docs</a>
+  </p>
 </div>
 
-<p align="center">
-  <a href="docs/CONFIGURATION.md">Configuration</a> ·
-  <a href="docs/FFLAGS.md">FFlags</a> ·
-  <a href="docs/VR.md">VR</a> ·
-  <a href="docs/PRIVACY.md">Privacy</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="https://discord.gg/DbAUG9hBFU">Discord</a>
-</p>
+> **Attribution:** This repository is a modified performance fork of
+> **[CoderDayton/nightcap-mac](https://github.com/CoderDayton/nightcap-mac)**
+> (licensed under [GPL-3.0-or-later](LICENSE)), a Mach-O loader and Darwin
+> compatibility layer that runs Roblox's x86-64 macOS desktop client directly on
+> Linux using Vulkan. All credit for the core loader, Metal-to-Vulkan translator,
+> launcher, and upstream upscaling integration goes to the original Nightcap
+> authors.
 
-Nightcap is a Mach-O loader and Darwin compatibility layer. It runs the x86-64
-build of Roblox's RobloxPlayer.app directly on Linux and draws its Metal
-graphics with Vulkan. You get the full macOS desktop client, without emulation.
+This fork (`nightcap-mac-mod`) targets **integrated GPUs (iGPUs) and low-end
+Vulkan hardware** on Linux—originally tuned and measured on an Intel HD Graphics
+530 (Skylake GT2, 24 EU)—adding:
 
-This is the Mac edition of Nightcap. The
-[Android edition](https://github.com/CoderDayton/nightcap) runs Roblox's Android
-app instead.
+- **`Nightcap-FG`:** A custom Vulkan frame-generation engine with a dedicated
+  4-semaphore swapchain acquire pool, 1/8-res optical flow, 1/4-res reverse-Z
+  3D depth disocclusion, and 4 modes (`dlss` 2×, `spacewarp`, `3x`, `4x`).
+- **Fast 1-Pass Spatial Upscaler + Edge-Directed FXAA Lite:** Replaces the
+  heavy multi-pass SGSR 2 pipeline with a fast bilinear + edge-attenuated CAS +
+  4-tap diagonal FXAA Lite pass.
+- **Zero-Extra-Pass Shader Pack:** Built-in presets (`hd530`, `cinema`, `anime`,
+  `crisp`, `night`) executed directly inside `sa-rcas.frag`.
+- **iGPU & Vulkan Pipeline Optimizations:** Automatic negative mip LOD bias +
+  anisotropic filtering, GPU-timing DRS, half-rate shadow caching & scaling,
+  safe shader skipping, UMA zero-copy uploads, persistent `VkPipelineCache` /
+  SPIR-V disk caching, SGSR 2 Lite, and Vulkan-safe fast-math.
 
-Nightcap is an independent community project. It is not affiliated with Roblox
-Corporation and does not ship the Roblox client; it downloads it from Roblox on
-first launch.
+Every mod is controlled via `NIGHTCAP_MOD_*` environment variables and can be
+toggled independently without patching or modifying the Roblox client.
 
-## Two editions
+---
 
-| Edition | Runs | Repo |
-|---|---|---|
-| Nightcap Android | Roblox's Android app | [CoderDayton/nightcap](https://github.com/CoderDayton/nightcap) |
-| Nightcap Mac | Roblox's macOS desktop client | this repo |
+## Benchmarks
 
-## Highlights
+Measured side-by-side at **1920×1080** on real hardware running *Anime
+Adventures* (Roblox):
 
-- **Roblox's macOS client.** The same build Mac players run, without
-  emulation.
-- **Always up to date.** Nightcap downloads Roblox for you and keeps it
-  current, always on Roblox's newest build.
-- **Server history.** The launcher keeps the servers you played on, checks
-  which still run and rejoins them the way you first joined, private servers
-  included. Paste a roblox.com link or place ID to join any game.
-- **Upscaling.** SGSR 2 or FSR 3.1 draw the 3D world smaller and rebuild it
-  at full size; menus and text stay sharp. Without an upscaler, TAA smooths
-  edges, and SA-RCAS sharpening works either way. See
-  [Performance](docs/PERFORMANCE.md).
-- **Mods.** Swap Roblox's font, cursors and character sounds for your own,
-  replace textures, or drop in any file of the client's. Nothing in the
-  client is patched or overwritten.
-- **FFlag editor.** Each known flag says what it does, dropped flags are
-  marked, and sets of flags save as presets.
-- **Overlays** for frame rate, ping and the server's location.
-- **Discord** shows the game you're playing, with a join button for public
-  servers.
+- **Machine:** Dell Latitude E5470 · Intel Core i7-6820HQ (4C/8T) · Intel HD
+  Graphics 530 (Skylake-H GT2, 24 EU) · 16 GiB RAM
+- **OS:** Fedora 45 (KDE Plasma Wayland, 60 Hz panel)
+- **Baseline:** Stock `nightcap-mac` AppImage (SGSR 2, 3 swapchain images, FG off)
+- **Modded:** `nightcap-mac-mod` via `./tools/nightcap-mod.sh` (Fast 1-Pass +
+  FXAA Lite + `hd530` preset + DRS 40–80% + Shadow 50% @ 1/2 rate + AO off +
+  `clouds` skip + Nightcap-FG `dlss` 2×, 6 swapchain images)
 
-## Install
+| Scenario | Stock Nightcap (SGSR 2, No FG) | Nightcap-Mod (Fast 1-Pass + FG 2×) | Speedup |
+| :--- | :--- | :--- | :--- |
+| **Graphics Low (1/10)** *(MangoHud)* | `17–23 FPS` (`~44–59 ms`) | **`35–64 FPS`** (`~16–28 ms`) | **~2.4× FPS** |
+| **Graphics Max (10/10)** *(MangoHud)* | `8–12 FPS` (`~82–127 ms`) | **`22–26 FPS`** (`~39–46 ms`) | **~2.5× FPS** |
+| **1:1 Split-Screen (Low 1/10)** *(MangoHud)* | `26–29 FPS` (`~35–39 ms`) | **`36–50 FPS`** (`~20–28 ms`) | **~1.6× FPS** |
+| **Upscale Pass GPU Cost** | `~17 ms` (Stock SGSR 2) | **`~3–6 ms`** (Fast 1-Pass + FXAA) | **~3–5× cheaper** |
 
-You need Linux on x86-64 and a GPU with Vulkan 1.3. The first launch downloads
-Roblox, which takes a few minutes.
+Verified Nightcap-FG session telemetry (`skip acq=0` across every 10-second window):
 
-### Quick install
-
-```sh
-curl -fsSL https://github.com/CoderDayton/nightcap-mac/releases/latest/download/install.sh | bash
+```text
+[nightcap-mod] FrameGen(dlss): 10.0s real 27.7 fps -> out 55.4 fps (+278 gen, skip acq=0 cut=0), fg_gpu 6.77 ms
+[nightcap-mod] FrameGen(dlss): 10.0s real 21.5 fps -> out 42.5 fps (+211 gen, skip acq=0 cut=4), fg_gpu 6.03 ms
+[nightcap-mod] FrameGen(dlss): 10.1s real 18.8 fps -> out 37.6 fps (+189 gen, skip acq=0 cut=0), fg_gpu 7.58 ms
+[nightcap-mod] FrameGen(dlss): 10.1s real 12.5 fps -> out 25.0 fps (+126 gen, skip acq=0 cut=0), fg_gpu 6.29 ms
+[nightcap-mod] FrameGen(dlss): 10.1s real 12.2 fps -> out 24.3 fps (+123 gen, skip acq=0 cut=0), fg_gpu 6.16 ms
 ```
 
-The script looks at your system and offers what fits it, best first: the AUR on
-Arch-based systems, the package on Fedora 44/45 and Ubuntu 26.04, Nix on
-NixOS, the Flatpak on SteamOS and Fedora Atomic, and the AppImage everywhere
-else. It then asks whether Nightcap should open Roblox's Play buttons on the
-website. Downloads are installed only when they match the release's signed
-`SHA256SUMS`. Run it again to update.
+*Note: Frame generation doubles visual smoothness and presented frame rate; it
+does not reduce native game simulation latency. For the lowest input latency in
+fast camera turns, try `NIGHTCAP_MOD_FG_MODE=spacewarp`.*
 
-Options go after `bash -s --`, for example `... | bash -s -- --method flatpak`:
-`--method` skips the question, `--version X.Y.Z` installs that release,
-`--yes` takes the recommended answers, and `--uninstall` removes Nightcap
-(`--purge` also deletes its settings and the Roblox it downloaded).
+---
 
-To install by hand instead, pick the package for your system below, or build it
-[from source](#from-source). The signed `SHA256SUMS` on the
-[releases page](https://github.com/CoderDayton/nightcap-mac/releases/latest)
-covers every file.
+## What's New in This Mod
 
-### AppImage
+### 1. `Nightcap-FG` — Custom Vulkan Frame Generation
+Located in `src/upscale/framegen.cc`, `include/nightcap/upscale/framegen.h`, and
+`src/upscale/shaders/fg_*.{comp,frag}`:
 
-Download `Nightcap-Mac-x86_64.AppImage` from the
-[latest release](https://github.com/CoderDayton/nightcap-mac/releases/latest),
-make it executable, and run it:
+- **Dedicated 4-Semaphore Acquire Pool:** `VulkanSwapchain` allocates 6 images
+  plus a 4-semaphore `extra_spares_` pool so `TryAcquireSameGeneration()` never
+  contends with the client's primary `spare_acquire_` semaphore (`skip acq=0`).
+- **Low-Bandwidth Motion & Depth Pipeline:**
+  - `fg_luma.comp` — downsamples frames for optical flow.
+  - `fg_depth_down.comp` — resolves Roblox reverse-Z 3D depth (standard &
+    multisampled) to 1/4 display resolution (`R32_SFLOAT`).
+  - `fg_flow.comp` — 1/8-res motion estimation with a fast 5-tap cross + 4-dir
+    diamond search seeded by 3D depth.
+  - `fg_smooth.comp` — depth-aware bilateral flow smoothing to prevent
+    foreground silhouettes from smearing onto the background.
+  - `fg_warp.frag` — confidence-gated disocclusion warping with hard depth cuts
+    and aggressive fallback snapping to reduce ghosting.
+- **4 Modes (`NIGHTCAP_MOD_FG_MODE`):**
+  - `dlss` *(default, recommended)*: Clean 2× interpolated output with capped
+    pacing wait.
+  - `spacewarp`: Low-latency mouse-extrapolated warping driven by a lock-free
+    SDL3 relative mouse accumulator (`include/nightcap/base/fg_mouse.h`).
+  - `3x`: Adaptive 1×/2×/3× multi-frame generation.
+  - `4x`: Auto-60 adaptive 1×/2×/3×/4× multi-frame generation.
+- **Opt-In Quality Flags:** `NIGHTCAP_MOD_FG_SPLIT=1` (pure-3D split-layer
+  capture so UI stays unwarped; heavier on DDR4 bandwidth) and
+  `NIGHTCAP_MOD_FG_SHARP=1` (5-tap Catmull-Rom sharp warp).
 
-```sh
-chmod +x Nightcap-Mac-x86_64.AppImage
-./Nightcap-Mac-x86_64.AppImage
-```
+### 2. Fast 1-Pass Upscaler + Edge-Directed FXAA Lite
+Implemented in `src/upscale/shaders/sa-rcas.frag` and `src/upscale/sharpen.cc`:
 
-The first run asks to add it to your app menu, where it also opens Roblox
-links from the website unless another app already does. Move the AppImage and run it once from its new place
-and the entry follows; delete it and the entry goes at the next start of any
-Nightcap. Settings > System > Runtime turns the entry on or off.
+- Bypasses SGSR 2's heavy temporal compute passes when
+  `NIGHTCAP_MOD_FAST_UPSCALE=1`.
+- Combines bilinear scaling with edge-attenuated Contrast Adaptive Sharpening
+  (CAS) and a 4-tap diagonal **FXAA Lite** shimmer filter (`NIGHTCAP_MOD_FXAA=1`).
 
-### Arch Linux
+### 3. Zero-Extra-Pass Shader Pack
+Executed inside the existing `sa-rcas.frag` pass with no additional render
+target switches:
 
-`nightcap-mac-bin` installs the latest release and `nightcap-mac-git`
-builds the current `main` branch. Install one or the other; they replace each
-other.
+| Preset (`NIGHTCAP_MOD_PRESET`) | Character | Defaults (`vib / con / bloom / haze / vig / warm / lift / ao / clarity / aces`) |
+| :--- | :--- | :--- |
+| `hd530` *(recommended)* | Clean, balanced, zero extra depth taps | `0.20 / 0.08 / 0.00 / 0.00 / 0.07 / 0.03 / 0.00 / 0.00 / 0.22 / 0.35` |
+| `cinema` | Warm filmic look with soft bloom & AO | `0.18 / 0.12 / 0.16 / 0.08 / 0.10 / 0.04 / 0.00 / 0.30 / 0.18 / 0.30` |
+| `anime` | Vibrant, punchy highlights for stylized games | `0.30 / 0.08 / 0.22 / 0.07 / 0.00 / 0.03 / 0.02 / 0.30 / 0.18 / 0.30` |
+| `crisp` | Minimal sharpening + subtle clarity | `0.12 / 0.06 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.20 / 0.00` |
+| `night` | Cool tint, lifted shadows, bloom | `0.16 / 0.10 / 0.26 / 0.06 / 0.08 / -0.04 / 0.04 / 0.30 / 0.18 / 0.30` |
 
-```sh
-paru -S nightcap-mac-bin    # or: yay -S nightcap-mac-bin
-paru -S nightcap-mac-git    # latest main, built from source
-```
+Every parameter can be overridden individually via environment variables.
 
-Each release also has a pacman package:
+### 4. iGPU & Vulkan Pipeline Optimizations
+- **Auto Negative Mip LOD Bias + Anisotropic Filtering** (`src/metal/resources.cc`):
+  Sets `mipLodBias = -log2(display / render)` and raises `maxAnisotropy` (2×–16×)
+  so low-res textures stay crisp when upscaled.
+- **GPU-Timing DRS** (`src/metal/render_scale.cc`, `src/metal/gpu_timing.cc`):
+  Adjusts render scale smoothly between `DRS_MIN` and `DRS_MAX` using an EMA of
+  real Vulkan timestamp frame times.
+- **Shadow Map Scaling & Half-Rate Caching** (`src/metal/command.cc`,
+  `src/metal/encode.cc`, `src/metal/scene_upscale.cc`): Scales shadow maps
+  down to `25–100%` and optionally caches/skips shadow passes on alternating
+  frames (`NIGHTCAP_MOD_SHADOW_RATE=2`).
+- **Safe Shader Skipping** (`src/metal/pipeline.cc`, `src/metal/hd530_mods.cc`):
+  Skips `ao` (HBAO/SSAO) and `clouds` cleanly. (`sunrays` is opt-in only and
+  off by default because skipping it without clearing its half-float target can
+  produce blocky artifacts in some games.)
+- **UMA Zero-Copy Uploads** (`src/metal/upload_staging.cc`): Writes uploads
+  `>= 64 KiB` directly into `DEVICE_LOCAL | HOST_VISIBLE` memory on iGPUs.
+- **Persistent Caches:** Saves `VkPipelineCache` and translated SPIR-V shaders
+  to disk (`~/.cache/nightcap/spirv-cache`) to cut repeat-launch stutter.
+- **SGSR 2 Lite & Vulkan Fast-Math:** Skips opaque reactive-mask copies when
+  using SGSR 2 (`NIGHTCAP_MOD_SGSR2_FAST=1`) and enables safe fast-math
+  relaxations in AIR translation/shaders (`NIGHTCAP_MOD_FASTMATH=1`).
 
-```sh
-sudo pacman -U nightcap-mac-<version>-1-x86_64.pkg.tar.zst
-```
+---
 
-### Ubuntu
+## Build & Install
 
-The DEB is built for Ubuntu 26.04:
+You need Linux x86-64 and a GPU supporting **Vulkan 1.3**.
 
-```sh
-sudo apt install ./nightcap-mac_<version>-1_amd64.deb
-```
+### Option A — Native Linux Build
 
-### Fedora
-
-There's an RPM for Fedora 44 (`fc44`) and Fedora 45 (`fc45`):
-
-```sh
-sudo dnf install ./nightcap-mac-<version>-1.fc45.x86_64.rpm
-```
-
-### Flatpak
-
-```sh
-flatpak install --user https://coderdayton.github.io/nightcap-mac/nightcap-mac.flatpakref
-flatpak run io.github.CoderDayton.nightcap-mac
-```
-
-Updates arrive through `flatpak update`. To open Roblox links, the Flatpak
-needs your `~/.config/mimeapps.list`; Settings > System > Roblox links shows
-the command that shares it. A desktop's own list, such as
-`gnome-mimeapps.list`, stays outside the sandbox and is read first.
-
-### Nix
-
-The flake's default package is the latest release's AppImage, so installing
-needs no compiling and no extra setup:
-
-```sh
-nix profile install github:CoderDayton/nightcap-mac
-nightcap
-```
-
-To update, run `nix profile upgrade --all`. On NixOS, add
-`github:CoderDayton/nightcap-mac` as a flake input and put
-`packages.x86_64-linux.nightcap-mac` in `environment.systemPackages`, or use
-`overlays.default`, which adds `pkgs.nightcap-mac`.
-
-`nightcap-mac-src` builds from source instead. Releases of it are prebuilt in
-the `nightcap-mac` Cachix cache (`cachix use nightcap-mac`); without that, Nix
-compiles Nightcap and its libc++.
-
-### From source
+Install the build dependencies listed in [CONTRIBUTING.md](CONTRIBUTING.md)
+(plus `glslc` if you modify shaders), then build:
 
 ```sh
-make build
-sudo make install
-nightcap
+git clone --recursive https://github.com/hiep-py/nightcap-mac-mod.git
+cd nightcap-mac-mod
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
 ```
 
-The packages to install first are listed in [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Launcher and settings
-
-Nightcap opens to the launcher from the app menu. A Roblox link from the
-website skips it and starts the game.
-
-- **Home**: Download Roblox on first start, then the last three servers you
-  can rejoin. Rejoin repeats the original join, private servers included.
-- **Servers**: up to `launcher.server_history` past servers with their game
-  icons and whether each still runs, plus a box that joins any game by place
-  ID or roblox.com link.
-- **Play** sits at the bottom of every page. "Skip
-  launcher" opens the game directly from then on, and `launcher.after_play`
-  keeps the launcher open, hides it to the tray or closes it once the game
-  shows. `launcher.reopen_after_game` brings it back when the game closes.
-- **Settings**: nine pages under Play, Personalize, Online and Advanced.
-  Ctrl+F searches every setting and FFlag. System > Roblox links makes
-  Nightcap the app that opens join links.
+To install locally without touching system directories:
 
 ```sh
-nightcap --launcher   # Home
-nightcap --settings   # the settings pages
-nightcap --play       # the game, without the launcher
+cmake --install build --prefix "$HOME/.local/opt/nightcap-mac-mod"
 ```
 
-Settings writes `~/.config/nightcap/config.yaml` as you change things and
-keeps your comments and layout. Overlay changes apply at once, even in game;
-the rest apply the next time Nightcap starts. To edit the file by hand, see
-[Configuration](docs/CONFIGURATION.md) for every key.
+### Option B — Containerized Fedora 45 Build (Podman)
 
-## If something goes wrong
+A ready-to-use builder definition is included in [`Containerfile.mod`](Containerfile.mod):
 
-- The log of the last session is `~/.local/state/nightcap/logs/latest.log`.
-- A crash leaves a support bundle in `~/.local/state/nightcap/support/`, with
-  folder names and links removed. It's never uploaded. A crash during play
-  also opens a dialog with the error and a button to the bundle; one after you
-  quit doesn't.
-- Ask on [Discord](https://discord.gg/DbAUG9hBFU).
+```sh
+podman build -f Containerfile.mod -t nightcap-mac-mod-build:fedora-45 .
 
-## Docs
+mkdir -p "$HOME/.cache/nightcap-mod-cache/build"
+podman run --rm \
+  -v "$PWD:/src:Z" \
+  -v "$HOME/.cache/nightcap-mod-cache:/cache:Z" \
+  nightcap-mac-mod-build:fedora-45 \
+  bash -c 'cmake -S /src -B /cache/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /cache/build -j"$(nproc)"'
+```
 
-- [Configuration](docs/CONFIGURATION.md): every setting, variable and command
-- [FFlags](docs/FFLAGS.md): Roblox's hidden settings
-- [VR](docs/VR.md): playing in an OpenXR headset (off in this version)
-- [Performance](docs/PERFORMANCE.md): what the upscalers cost and gain, and how to measure them
-- [Privacy](docs/PRIVACY.md): what Nightcap stores and what it connects to
-- [Contributing](CONTRIBUTING.md): building, the code map and code rules
+### Rebuilding Shaders
 
-## Support
+If you edit any shader in `src/upscale/shaders/`:
 
-Support Nightcap by giving it a star or with:
+```sh
+./tools/upscale/compile-shaders.sh
+```
 
-<a href='https://ko-fi.com/U7U01WTJF9' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi2.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
+Requires `glslc` (`shaderc`) to regenerate `src/upscale/shaders.inc`.
 
-LTC: `LdABR2ELRYrUESWZWrEk1uNx38gHHMuHUU`
+---
 
-## License
+## Quick Start
 
-[GPL-3.0-or-later](LICENSE).
+Use the portable launcher [`tools/nightcap-mod.sh`](tools/nightcap-mod.sh)
+with the recommended iGPU preset enabled by default:
+
+```sh
+./tools/nightcap-mod.sh
+```
+
+It automatically resolves `$NIGHTCAP_BIN`, then
+`~/.local/opt/nightcap-mac-mod/bin/nightcap`, then `nightcap` in `$PATH`.
+
+Common overrides:
+
+```sh
+# Use a custom binary path
+NIGHTCAP_BIN=./build/nightcap ./tools/nightcap-mod.sh
+
+# Switch FrameGen mode (dlss | spacewarp | 3x | 4x)
+NIGHTCAP_MOD_FG_MODE=spacewarp ./tools/nightcap-mod.sh
+
+# Disable FrameGen to compare raw FPS
+NIGHTCAP_MOD_FRAMEGEN=0 ./tools/nightcap-mod.sh
+
+# Try the Anime shader preset
+NIGHTCAP_MOD_PRESET=anime ./tools/nightcap-mod.sh
+
+# Print GPU & upscaler timing every 10 seconds
+NIGHTCAP_GPU_REPORT=10 ./tools/nightcap-mod.sh
+```
+
+---
+
+## Environment Variable Reference
+
+### Core Performance & Frame Generation
+
+| Variable | Values | Launcher Default | Code Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `NIGHTCAP_MOD_ANISO` | `0`, `2`–`16` | `4` | `0` (client) | Minimum anisotropic filtering on linear mipmapped samplers |
+| `NIGHTCAP_MOD_MIP_BIAS` | `auto`, `off`, `<float>` | `auto` | `auto` | Automatic `-log2(display / render)` mip LOD bias, off, or fixed offset |
+| `NIGHTCAP_MOD_DRS` | `0` / `1` | `1` | `0` | Enable GPU-timing Dynamic Resolution Scaling |
+| `NIGHTCAP_MOD_DRS_MIN` | `35`–`95` | `40` | `50` | Minimum DRS render scale (%) |
+| `NIGHTCAP_MOD_DRS_MAX` | `DRS_MIN`–`100` | `80` | `85` | Maximum DRS render scale (%) |
+| `NIGHTCAP_MOD_AO` | `on` / `off` | `off` | `on` | Skip HBAO/SSAO fragment passes |
+| `NIGHTCAP_MOD_SKIP` | CSV: `ao,clouds,dof,sunrays` | `clouds` | *(empty)* | Selectively skip expensive passes (`sunrays` opt-in only) |
+| `NIGHTCAP_MOD_SHADOW_SCALE` | `25`–`100` | `50` | `100` | Scale shadow map resolution (%) |
+| `NIGHTCAP_MOD_SHADOW_RATE` | `1`–`4` | `2` | `1` | Shadow update divider (`2` = half-rate shadow caching) |
+| `NIGHTCAP_MOD_UMA` | `auto` / `1` / `0` | `auto` | `0` | Zero-copy upload bypass (`>= 64 KiB`) for iGPUs |
+| `NIGHTCAP_MOD_PIPELINE_CACHE` | `0` / `1` | `1` | `0` | Persist `VkPipelineCache` across runs |
+| `NIGHTCAP_MOD_SPIRV_CACHE` | `0` / `1` | `1` | `0` | Cache translated SPIR-V shaders on disk |
+| `NIGHTCAP_MOD_SGSR2_FAST` | `0` / `1` | `1` | `0` | SGSR 2 Lite: skip opaque reactive-mask copy |
+| `NIGHTCAP_MOD_FASTMATH` | `0` / `1` | `1` | `0` | Enable Vulkan-safe fast-math shader translation flags |
+| `NIGHTCAP_MOD_FAST_UPSCALE` | `0` / `1` | `1` | `0` | Use Fast 1-Pass spatial upscaler instead of SGSR 2 |
+| `NIGHTCAP_MOD_FRAMEGEN` | `0` / `1` | `1` | `0` | Enable custom `Nightcap-FG` Vulkan frame generation |
+| `NIGHTCAP_MOD_FG_MODE` | `dlss`, `spacewarp`, `3x`, `4x` | `dlss` | `dlss` | Frame generation strategy (2× recommended) |
+| `NIGHTCAP_MOD_FG_SPLIT` | `0` / `1` | `0` | `0` | Opt-in pure-3D split-layer capture (no UI warp; heavier) |
+| `NIGHTCAP_MOD_FG_SHARP` | `0` / `1` | `0` | `0` | Opt-in 5-tap Catmull-Rom sharp warp (heavier) |
+
+### Anti-Aliasing & Zero-Extra-Pass Shader Pack
+
+| Variable | Values | Launcher Default | Description |
+| :--- | :--- | :--- | :--- |
+| `NIGHTCAP_MOD_FXAA` | `0`, `1`, or `0.0`–`1.0` | `1` | Edge-Directed FXAA Lite strength in Fast 1-Pass |
+| `NIGHTCAP_MOD_RESHADE` | `0` / `1` | `1` | Master toggle for the `sa-rcas.frag` shader pack |
+| `NIGHTCAP_MOD_PRESET` | `hd530`, `cinema`, `anime`, `crisp`, `night`, `custom` | `hd530` | Color/tone preset |
+| `NIGHTCAP_MOD_VIBRANCE` | `-0.5` to `1.0` | *(preset)* | Adaptive vibrance boost |
+| `NIGHTCAP_MOD_CONTRAST` | `0.0` to `0.5` | *(preset)* | Subtle filmic S-curve contrast |
+| `NIGHTCAP_MOD_DEBAND` | `0.0` to `1.0` | *(preset)* | 1/255 dithering to remove sky/fog banding |
+| `NIGHTCAP_MOD_FAKE_BLOOM` | `0.0` to `1.0` | *(preset)* | Single-pass fake highlight bloom |
+| `NIGHTCAP_MOD_HAZE` | `0.0` to `0.5` | *(preset)* | Atmospheric haze blend |
+| `NIGHTCAP_MOD_VIGNETTE` | `0.0` to `0.5` | *(preset)* | Edge vignette intensity |
+| `NIGHTCAP_MOD_WARMTH` | `-0.25` to `0.25` | *(preset)* | Warm/cool color temperature shift |
+| `NIGHTCAP_MOD_SHADOW_LIFT` | `0.0` to `0.25` | *(preset)* | Lift crushed dark shadows |
+| `NIGHTCAP_MOD_CONTACT_AO` | `0.0` to `1.0` | *(preset)* | Opt-in 4-tap depth contact AO (`0.00` in `hd530`) |
+| `NIGHTCAP_MOD_CLARITY` | `0.0` to `1.0` | *(preset)* | Local clarity micro-contrast |
+| `NIGHTCAP_MOD_ACES` | `0.0` to `1.0` | *(preset)* | ACES Filmic highlight roll-off blend |
+
+---
+
+## Upstream Docs
+
+- [Configuration](docs/CONFIGURATION.md): settings, YAML keys, and commands
+- [FFlags](docs/FFLAGS.md): Roblox's hidden engine flags
+- [Performance](docs/PERFORMANCE.md): upstream upscaler analysis and profiling
+- [VR](docs/VR.md): OpenXR headset notes
+- [Privacy](docs/PRIVACY.md): what Nightcap stores and connects to
+- [Contributing](CONTRIBUTING.md): dependencies, code map, and conventions
+
+## License & Disclaimer
+
+Licensed under **[GPL-3.0-or-later](LICENSE)**.
+
+This is an independent community modification based on
+[CoderDayton/nightcap-mac](https://github.com/CoderDayton/nightcap-mac). It is
+not affiliated with Roblox Corporation and does not distribute the Roblox
+client.

@@ -35,6 +35,7 @@ public:
     Freer& freer() const { return *freer_; }
     SceneUpscaler& upscaler() const { return *upscaler_; }
     const graphics::VulkanDevice& vulkan() const { return *vulkan_; }
+    VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
     const DeviceCapabilities& capabilities() const { return capabilities_; }
     std::mutex& queue_lock() { return queue_lock_; }
     // Every queue submits to one Vulkan queue under queue_lock; each submit's
@@ -57,6 +58,7 @@ private:
     Device() = default;
 
     std::unique_ptr<graphics::VulkanDevice> vulkan_;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     DeviceCapabilities capabilities_;
     std::mutex queue_lock_;
     std::uint64_t submits_ = 0;

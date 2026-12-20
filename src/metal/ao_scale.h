@@ -45,6 +45,8 @@ struct AoSize {
     VkExtent2D made{};
 };
 std::optional<std::uint32_t> AoStepsSlot(const Function& fragment, const air::EntryPoint& entry);
+// Returns SkipFlag bitmask for skippable fragment shaders (AO, SunRays, Clouds, DoF).
+std::uint8_t SkipFlagsForShader(const Function& fragment);
 // Before such a draw. `sizes` are what a step may be 1 / asked of: the pass and its scaled inputs.
 void ScaleAoSteps(const StageBindings& fragment, std::uint32_t slot, std::span<const AoSize> sizes);
 

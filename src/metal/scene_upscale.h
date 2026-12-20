@@ -24,6 +24,7 @@ namespace nightcap::upscale {
 class Upscaler;
 class Sharpener;
 class Smaa;
+class FgDepthResolver;
 }
 
 namespace nightcap::metal {
@@ -61,6 +62,10 @@ public:
         drawn_.store((std::uint64_t{drawn.width} << 32) | drawn.height, std::memory_order_relaxed);
     }
     bool FrameShown(VkExtent2D largest_target) {
+        if (ever_upscaled_.load(std::memory_order_relaxed)) {
+            drawn_.store(0, std::memory_order_relaxed);
+            return false;
+        }
         const std::uint64_t drawn = drawn_.exchange(0, std::memory_order_relaxed);
         if (drawn == 0 || largest_target.width < (drawn >> 32) || largest_target.height < (drawn & 0xFFFFFFFFU)) {
             return false;
@@ -69,11 +74,13 @@ public:
     }
     // The frame's 3D pass was shown by the upscaler, so it is not counted.
     void Upscaled() {
+        ever_upscaled_.store(true, std::memory_order_relaxed);
         drawn_.store(0, std::memory_order_relaxed);
         missed_.store(0, std::memory_order_relaxed);
     }
 
 private:
+    std::atomic<bool> ever_upscaled_{false};
     std::atomic<std::uint64_t> drawn_{0};
     std::atomic<std::uint32_t> missed_{0};
 };
@@ -120,6 +127,10 @@ struct PassScene {
     bool opaque_taken = false;
     std::uint32_t see_through_at = kNoDraw;
     std::uint32_t solid_after = 0;
+    // Nightcap-FG v2: staged pure-3D capture metadata for the current screen pass.
+    std::shared_ptr<Texture> fg_depth;
+    std::optional<upscale::Reprojection> fg_reproj;
+    std::size_t fg_slot = 0;
 };
 
 class SceneUpscaler final {
@@ -180,6 +191,13 @@ public:
     // With the lock held. SMAA's result before it is sharpened, kept like Shown's.
     Result<std::shared_ptr<Texture>> Smoothed(const std::shared_ptr<Device>& device, const TextureDescriptor& scene,
                                               VkExtent2D size);
+    // Nightcap-FG v2 4-slot ring for real 3D depth and pure-3D scene snapshots.
+    static constexpr std::size_t kFgRing = 4;
+    std::size_t NextFgSlot() { return fg_ring_idx_++ % kFgRing; }
+    upscale::FgDepthResolver* FgDepthResolver();
+    Result<std::shared_ptr<Texture>> FgDepth(const std::shared_ptr<Device>& device, std::size_t slot, VkExtent2D size);
+    Result<std::shared_ptr<Texture>> FgPure3d(const std::shared_ptr<Device>& device, std::size_t slot,
+                                              const TextureDescriptor& drawable_desc, VkExtent2D size);
     upscale::CameraHistory& history() { return history_; }
     std::mutex& lock() { return lock_; }
 
@@ -249,6 +267,11 @@ private:
     std::unique_ptr<upscale::Smaa> smaa_;
     std::shared_ptr<Texture> smoothed_;
     bool smaa_failed_ = false;
+    std::array<std::shared_ptr<Texture>, kFgRing> fg_depth_ring_{};
+    std::array<std::shared_ptr<Texture>, kFgRing> fg_pure3d_ring_{};
+    std::size_t fg_ring_idx_ = 0;
+    std::unique_ptr<upscale::FgDepthResolver> fg_depth_resolver_;
+    bool fg_depth_failed_ = false;
 };
 
 }

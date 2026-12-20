@@ -182,6 +182,8 @@ public:
     std::optional<std::uint32_t> bloom_params_slot() const { return bloom_params_slot_; }
     // The fragment buffer slot whose ambient occlusion texel steps are fitted before each draw.
     std::optional<std::uint32_t> ao_steps_slot() const { return ao_steps_slot_; }
+    // SkipFlag bitmask for skippable fragment shaders (AO, SunRays, Clouds, DoF).
+    std::uint8_t skip_flags() const { return skip_flags_; }
     Result<VkPipeline> Get(const RenderVariant& variant);
     bool Made(const RenderVariant& variant);
 
@@ -204,6 +206,7 @@ private:
     const air::Argument* vertex_buffer_zero_ = nullptr;
     std::optional<std::uint32_t> bloom_params_slot_;
     std::optional<std::uint32_t> ao_steps_slot_;
+    std::uint8_t skip_flags_ = 0;
     std::array<VkFormat, kColorTargets> color_formats_{};
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
     VkFormat stencil_format_ = VK_FORMAT_UNDEFINED;

@@ -15,6 +15,7 @@
 
 #include "ao_scale.h"
 #include "bloom_scale.h"
+#include "hd530_mods.h"
 #include "nightcap/perf/trace.h"
 #include "nightcap/metal/pixel_format.h"
 
@@ -321,12 +322,20 @@ Result<std::unique_ptr<Sampler>> Sampler::Create(std::shared_ptr<Device> device,
     // Not mipmapped: Vulkan has no such filter, so the top level is all the
     // sampler may reach.
     info.maxLod = descriptor.mip_filter == 0 ? 0.25F : std::min(descriptor.lod_max, VK_LOD_CLAMP_NONE);
-    if (descriptor.max_anisotropy > 1 && out->device_->vulkan().features().samplerAnisotropy == VK_TRUE) {
-        info.anisotropyEnable = VK_TRUE;
-        info.maxAnisotropy = static_cast<float>(std::min<std::uint64_t>(descriptor.max_anisotropy, 16));
-    }
     info.compareEnable = descriptor.compare != 0 ? VK_TRUE : VK_FALSE;
     info.compareOp = CompareOp(descriptor.compare);
+    std::uint64_t aniso = descriptor.max_anisotropy;
+    if (GetHd530Mods().aniso > 1 && info.compareEnable == VK_FALSE && info.maxLod > 0.25F &&
+        info.minFilter == VK_FILTER_LINEAR) {
+        aniso = std::max<std::uint64_t>(aniso, static_cast<std::uint64_t>(GetHd530Mods().aniso));
+    }
+    if (aniso > 1 && out->device_->vulkan().features().samplerAnisotropy == VK_TRUE) {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(out->device_->vulkan().physical_device(), &properties);
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = std::min(static_cast<float>(std::min<std::uint64_t>(aniso, 16)),
+                                      properties.limits.maxSamplerAnisotropy);
+    }
     info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     if (const VkResult result = vkCreateSampler(out->device_->vulkan().device(), &info, nullptr, &out->sampler_);
         result != VK_SUCCESS) {
@@ -386,6 +395,7 @@ Result<std::unique_ptr<RenderPipeline>> RenderPipeline::Create(std::shared_ptr<D
         fragment_entry = &fragment->entry;
         out->bloom_params_slot_ = BloomParamsSlot(*descriptor.fragment, fragment->entry);
         out->ao_steps_slot_ = AoStepsSlot(*descriptor.fragment, fragment->entry);
+        out->skip_flags_ = SkipFlagsForShader(*descriptor.fragment);
     }
     NIGHTCAP_TRY_VOID(BuildLayout(out->layout_, std::move(device), {&vertex->entry, fragment_entry}));
 
@@ -584,8 +594,8 @@ Result<VkPipeline> RenderPipeline::Make(std::uint32_t key) const {
     info.layout = layout_.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     const perf::TraceScope zone(perf::ActiveProfileTrace(), "vkCreateGraphicsPipelines", "pipeline");
-    if (const VkResult result =
-            vkCreateGraphicsPipelines(layout_.device->vulkan().device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    if (const VkResult result = vkCreateGraphicsPipelines(
+            layout_.device->vulkan().device(), layout_.device->pipeline_cache(), 1, &info, nullptr, &pipeline);
         result != VK_SUCCESS) {
         return VulkanFail("vkCreateGraphicsPipelines", result);
     }
@@ -630,8 +640,8 @@ Result<VkPipeline> ComputePipeline::Get(const std::array<std::uint32_t, 3>& thre
     info.layout = layout_.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     const perf::TraceScope zone(perf::ActiveProfileTrace(), "vkCreateComputePipelines", "pipeline");
-    if (const VkResult result =
-            vkCreateComputePipelines(layout_.device->vulkan().device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    if (const VkResult result = vkCreateComputePipelines(
+            layout_.device->vulkan().device(), layout_.device->pipeline_cache(), 1, &info, nullptr, &pipeline);
         result != VK_SUCCESS) {
         return VulkanFail("vkCreateComputePipelines", result);
     }

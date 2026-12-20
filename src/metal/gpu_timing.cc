@@ -3,14 +3,17 @@
 
 #include "gpu_timing.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
 
+#include "hd530_mods.h"
 #include "nightcap/graphics/pacing.h"
 #include "nightcap/metal/upscale.h"
+#include "render_scale.h"
 
 namespace nightcap::metal::gpu_timing {
 namespace {
@@ -61,6 +64,8 @@ struct Totals {
     std::uint64_t upscales = 0;
     std::uint64_t buffers = 0;
     std::uint64_t frames = 0;
+    double drs_ema_ms = 0.0;
+    std::uint64_t drs_frames = 0;
 };
 
 Totals& Sums() {
@@ -87,7 +92,7 @@ void Report(Totals& t, std::uint64_t now_ns) {
 }
 
 VkQueryPool MakePool(const graphics::VulkanDevice& device) {
-    if (ReportSeconds() <= 0.0) return VK_NULL_HANDLE;
+    if (ReportSeconds() <= 0.0 && !GetHd530Mods().drs_enabled) return VK_NULL_HANDLE;
     const Clock& clock = ClockOf(device);
     if (clock.ns_per_tick == 0.0) return VK_NULL_HANDLE;
     {
@@ -157,18 +162,44 @@ void Collect(VkDevice device, VkQueryPool pool, bool frame) {
         const std::uint64_t ticks = (results[2 * end] - results[2 * start]) & t.mask;
         return static_cast<double>(ticks) * t.ns_per_tick;
     };
-    if (const double busy = span(kBufferStart, kBufferEnd); busy >= 0.0) {
+    const double busy = span(kBufferStart, kBufferEnd);
+    if (busy >= 0.0) {
         t.busy_ns += busy;
         ++t.buffers;
     }
-    if (const double upscale = span(kUpscaleStart, kUpscaleEnd); upscale >= 0.0) {
+    const double upscale = span(kUpscaleStart, kUpscaleEnd);
+    if (upscale >= 0.0) {
         t.upscale_ns += upscale;
         if (upscale > t.worst_upscale_ns) t.worst_upscale_ns = upscale;
         ++t.upscales;
     }
-    if (frame) ++t.frames;
-    const std::uint64_t now_ns = graphics::pacing::Now();
-    if (static_cast<double>(now_ns - t.since_ns) >= ReportSeconds() * 1e9) Report(t, now_ns);
+    if (frame) {
+        ++t.frames;
+        const Hd530Mods& mods = GetHd530Mods();
+        if (mods.drs_enabled && busy >= 0.0 && upscale >= 0.0) {
+            const double ms = busy / 1e6;
+            t.drs_ema_ms = (t.drs_ema_ms <= 0.0) ? ms : (0.95 * t.drs_ema_ms + 0.05 * ms);
+            if (++t.drs_frames >= 120) {
+                t.drs_frames = 0;
+                const int cur = SceneRenderScale();
+                int next = cur;
+                if (t.drs_ema_ms > 22.0 && cur > mods.drs_min) {
+                    next = std::max(mods.drs_min, cur - 5);
+                } else if (t.drs_ema_ms < 13.0 && cur < mods.drs_max) {
+                    next = std::min(mods.drs_max, cur + 5);
+                }
+                if (next != cur) {
+                    SetSceneRenderScale(next);
+                    std::fprintf(stderr, "[nightcap-mod] DRS: gpu_ema=%.2fms -> next target_scale=%d%%\n", t.drs_ema_ms,
+                                 next);
+                }
+            }
+        }
+    }
+    if (const double report_s = ReportSeconds(); report_s > 0.0) {
+        const std::uint64_t now_ns = graphics::pacing::Now();
+        if (static_cast<double>(now_ns - t.since_ns) >= report_s * 1e9) Report(t, now_ns);
+    }
 }
 
 }

@@ -1,0 +1,28 @@
+// Copyright 2026 nightcap-mac-mod
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// Nightcap-FG Pass 1: 1/8-res luma pyramid leaf via 4-tap box filter.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src_color;
+layout(binding = 1, r16f) uniform writeonly image2D dst_luma;
+
+layout(push_constant) uniform Params {
+  uvec2 luma_size;
+} pc;
+
+void main() {
+  const uvec2 p = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(p, pc.luma_size))) return;
+  const vec2 inv = 1.0 / vec2(pc.luma_size);
+  const vec2 uv = (vec2(p) + 0.5) * inv;
+  const vec2 o = 0.25 * inv;
+  vec3 c = textureLod(src_color, uv + vec2(-o.x, -o.y), 0.0).rgb;
+  c += textureLod(src_color, uv + vec2( o.x, -o.y), 0.0).rgb;
+  c += textureLod(src_color, uv + vec2(-o.x,  o.y), 0.0).rgb;
+  c += textureLod(src_color, uv + vec2( o.x,  o.y), 0.0).rgb;
+  const float luma = dot(c * 0.25, vec3(0.299, 0.587, 0.114));
+  imageStore(dst_luma, ivec2(p), vec4(luma, 0.0, 0.0, 0.0));
+}

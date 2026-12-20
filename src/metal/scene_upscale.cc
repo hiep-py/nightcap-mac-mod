@@ -16,8 +16,10 @@
 
 #include "command_state.h"
 #include "gpu_timing.h"
+#include "hd530_mods.h"
 #include "nightcap/graphics/vulkan_present_mode.h"
 #include "nightcap/metal/upscale.h"
+#include "nightcap/upscale/framegen.h"
 #include "nightcap/upscale/smaa.h"
 #include "nightcap/upscale/upscaler.h"
 
@@ -259,6 +261,7 @@ void SceneUpscaler::PassEnded(const PassScene& pass) {
     }
     NotePass(pass);
     if (pass.color != nullptr && pass.color->is_drawable()) {
+        AdvanceShadowFrame();
         {
             const std::lock_guard guard(lock_);
             screen_area_ = pass.area;
@@ -374,13 +377,20 @@ void SceneUpscaler::Used(VkExtent2D render, VkExtent2D display, VkExtent2D area,
     // passes with the 3D camera are drawn between them and must not count.
     jitter_area_ = area;
     jitter_phases_ = upscale::JitterPhases(render.width, display.width);
-    static const std::optional<float> bias_override = []() -> std::optional<float> {
-        const char* value = std::getenv("NIGHTCAP_SGSR2_MIP_BIAS");
-        if (value == nullptr) return std::nullopt;
-        return std::strtof(value, nullptr);
-    }();
-    mip_bias_ =
-        bias_override.value_or(std::log2(static_cast<float>(render.width) / static_cast<float>(display.width)) - 1.0F);
+    const Hd530Mods& mods = GetHd530Mods();
+    if (mods.mip_bias_mode == MipBiasMode::kOff) {
+        mip_bias_ = 0.0F;
+    } else if (mods.mip_bias_mode == MipBiasMode::kFixed) {
+        mip_bias_ = mods.mip_bias_fixed;
+    } else {
+        static const std::optional<float> bias_override = []() -> std::optional<float> {
+            const char* value = std::getenv("NIGHTCAP_SGSR2_MIP_BIAS");
+            if (value == nullptr) return std::nullopt;
+            return std::strtof(value, nullptr);
+        }();
+        mip_bias_ = bias_override.value_or(
+            std::log2(static_cast<float>(render.width) / static_cast<float>(display.width)) - 1.0F);
+    }
     scene_.reset();
     scene_depth_.reset();
     engaged_.store(true, std::memory_order_relaxed);
@@ -442,6 +452,13 @@ Result<std::shared_ptr<Texture>> SceneUpscaler::Opaque(const std::shared_ptr<Dev
 // FSR 2's auto-reactive mask compares the scene before and after its
 // see-through draws, which blend and write no depth: copied at the first.
 Result<void> CommandBuffer::CaptureSolidScene() {
+    if (GetHd530Mods().sgsr2_fast || GetHd530Mods().fast_upscale) {
+        static std::atomic<bool> told_lite{false};
+        if (!told_lite.exchange(true)) {
+            std::fprintf(stderr, "[nightcap-mod] SGSR 2 Lite: skipped opaque reactive-mask copy\n");
+        }
+        return {};
+    }
     State& state = *state_;
     PassScene& scene = state.scene;
     // Only the render-scaled 3D pass, or the full-size one when anti-aliasing:
@@ -524,6 +541,10 @@ std::optional<SceneJitter> SceneUpscaler::PassJitter(VkExtent2D area) {
     }();
     if (off || !engaged_.load(std::memory_order_relaxed)) return std::nullopt;
     const std::lock_guard guard(lock_);
+    if (GetHd530Mods().fast_upscale) {
+        if (!Same(area, jitter_area_)) return std::nullopt;
+        return SceneJitter{{0.0F, 0.0F}, mip_bias_};
+    }
     if (sub_pixel_bits_ < 0) {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(device_.vulkan().physical_device(), &properties);
@@ -623,6 +644,58 @@ Result<std::shared_ptr<Texture>> SceneUpscaler::Smoothed(const std::shared_ptr<D
     return smoothed_;
 }
 
+upscale::FgDepthResolver* SceneUpscaler::FgDepthResolver() {
+    if (fg_depth_resolver_ == nullptr && !fg_depth_failed_) {
+        Result<std::unique_ptr<upscale::FgDepthResolver>> made = upscale::FgDepthResolver::Create(device_.vulkan());
+        if (made) {
+            fg_depth_resolver_ = std::move(*made);
+        } else {
+            fg_depth_failed_ = true;
+            std::fprintf(stderr, "[nightcap-mod] Nightcap-FG depth resolver off: %s\n", made.error().message.c_str());
+        }
+    }
+    return fg_depth_resolver_.get();
+}
+
+Result<std::shared_ptr<Texture>> SceneUpscaler::FgDepth(const std::shared_ptr<Device>& device, std::size_t slot,
+                                                        VkExtent2D size) {
+    slot %= kFgRing;
+    std::shared_ptr<Texture>& entry = fg_depth_ring_[slot];
+    if (entry != nullptr && entry->descriptor().width == size.width && entry->descriptor().height == size.height) {
+        return entry;
+    }
+    entry.reset();
+    TextureDescriptor desc;
+    desc.pixel_format = 55;  // R32Float
+    desc.width = size.width;
+    desc.height = size.height;
+    desc.usage = kTextureUsageShaderRead | kTextureUsageShaderWrite;
+    desc.storage = StorageMode::kPrivate;
+    NIGHTCAP_TRY(made, Texture::Create(device, desc, false));
+    entry = std::move(made);
+    return entry;
+}
+
+Result<std::shared_ptr<Texture>> SceneUpscaler::FgPure3d(const std::shared_ptr<Device>& device, std::size_t slot,
+                                                         const TextureDescriptor& drawable_desc, VkExtent2D size) {
+    slot %= kFgRing;
+    std::shared_ptr<Texture>& entry = fg_pure3d_ring_[slot];
+    if (entry != nullptr && entry->descriptor().pixel_format == drawable_desc.pixel_format &&
+        entry->descriptor().width == size.width && entry->descriptor().height == size.height) {
+        return entry;
+    }
+    entry.reset();
+    TextureDescriptor desc;
+    desc.pixel_format = drawable_desc.pixel_format;
+    desc.width = size.width;
+    desc.height = size.height;
+    desc.usage = kTextureUsageShaderRead;
+    desc.storage = StorageMode::kPrivate;
+    NIGHTCAP_TRY(made, Texture::Create(device, desc, false));
+    entry = std::move(made);
+    return entry;
+}
+
 upscale::Upscaler* SceneUpscaler::Upscaler() {
     if (upscaler_ == nullptr && !failed_) {
         Result<std::unique_ptr<upscale::Upscaler>> made =
@@ -684,8 +757,10 @@ Result<std::shared_ptr<Texture>> CommandBuffer::UpscaleScene(VkCommandBuffer com
         return nullptr;
     }
     const bool sharpened_smaa = smaa && g_sharpness.load(std::memory_order_relaxed) > 0.0F;
-    upscale::Upscaler* const chosen = sharpen || smaa ? nullptr : upscaler.Upscaler();
-    upscale::Sharpener* const sharpener = sharpen || sharpened_smaa ? upscaler.SceneSharpener() : nullptr;
+    const bool fast_upscale = !sharpen && !smaa && !SceneAntiAliasing() && GetHd530Mods().fast_upscale;
+    upscale::Upscaler* const chosen = (sharpen || smaa || fast_upscale) ? nullptr : upscaler.Upscaler();
+    upscale::Sharpener* const sharpener =
+        (sharpen || sharpened_smaa || fast_upscale) ? upscaler.SceneSharpener() : nullptr;
     upscale::Smaa* const smoother = smaa ? upscaler.SceneSmoother() : nullptr;
     if (smaa ? smoother == nullptr : chosen == nullptr && sharpener == nullptr) {
         Skipped("it failed to start");
@@ -743,14 +818,67 @@ Result<std::shared_ptr<Texture>> CommandBuffer::UpscaleScene(VkCommandBuffer com
                                                      viewport, scissor);
                           });
         }
-    } else if (sharpen) {
+    } else if (sharpen || fast_upscale) {
+        std::shared_ptr<Texture> fg_depth;
+        if (fast_upscale) {
+            static std::atomic<bool> told_fast_up{false};
+            if (!told_fast_up.exchange(true)) {
+                std::fprintf(stderr,
+                             "[nightcap-mod] Fast 1-Pass Upscale active (%ux%u -> %ux%u, skipping SGSR 2)\n",
+                             render.width, render.height, display.width, display.height);
+            }
+            const std::size_t fg_slot = upscaler.NextFgSlot();
+            VkExtent2D depth_ext{};
+            if (frame->depth != nullptr) {
+                if (upscale::FgDepthResolver* const resolver = upscaler.FgDepthResolver(); resolver != nullptr) {
+                    depth_ext = {std::max(1U, (display.width + 3U) / 4U),
+                                 std::max(1U, (display.height + 3U) / 4U)};
+                    if (Result<std::shared_ptr<Texture>> made =
+                            upscaler.FgDepth(state.device, fg_slot, depth_ext);
+                        made) {
+                        fg_depth = *made;
+                        Texture& src_d = *frame->depth;
+                        state.Transition(commands, src_d, ShaderImageLayout(src_d));
+                        state.Touch(frame->depth);
+                        state.Transition(commands, *fg_depth, VK_IMAGE_LAYOUT_GENERAL);
+                        state.Touch(fg_depth);
+                        if (Result<void> r = resolver->Record(commands, src_d.view(), state.LayoutOf(src_d),
+                                                              src_d.descriptor().sample_count, render,
+                                                              fg_depth->view(), depth_ext);
+                            !r) {
+                            fg_depth.reset();
+                        } else {
+                            state.Transition(commands, *fg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        }
+                    }
+                }
+            }
+            if (GetHd530Mods().framegen) {
+                const upscale::Reprojection reproj = upscaler.history().Next(frame->camera);
+                scene.fg_depth = fg_depth;
+                scene.fg_reproj = reproj;
+                scene.fg_slot = fg_slot;
+                FrameGenCamera pkt;
+                pkt.clip_to_previous = reproj.clip_to_previous_columns;
+                pkt.reset = reproj.reset;
+                if (fg_depth != nullptr) {
+                    pkt.depth_view = fg_depth->view();
+                    pkt.depth_extent = depth_ext;
+                    pkt.depth_keep = fg_depth;
+                }
+                PublishFrameGenScene(std::move(pkt));
+            }
+        }
         state.Transition(commands, *source, ShaderImageLayout(*source));
-        if (step) step("sharpen");
+        if (step) step(fast_upscale ? "fast_upscale" : "sharpen");
         const VkImageLayout source_layout = state.LayoutOf(*source);
+        const VkImageView depth_view = fg_depth != nullptr ? fg_depth->view() : VK_NULL_HANDLE;
+        const VkImageLayout depth_layout =
+            fg_depth != nullptr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         done = ShowIn(state.layouts, commands, **shown, display,
                       [&](const auto& target, const auto& viewport, const auto& scissor) {
                           return sharpener->Draw(commands, source->view(), source_layout, render, target, viewport,
-                                                 scissor);
+                                                 scissor, depth_view, depth_layout, fast_upscale);
                       });
     } else {
         Texture& depth = *frame->depth;
@@ -765,7 +893,41 @@ Result<std::shared_ptr<Texture>> CommandBuffer::UpscaleScene(VkCommandBuffer com
         inputs.render = render;
         inputs.display = display;
         inputs.camera = upscaler.history().Next(frame->camera);
-        if (const std::shared_ptr<Texture>& opaque = upscaler.opaque(); frame->opaque && opaque != nullptr &&
+        if (GetHd530Mods().framegen) {
+            const std::size_t fg_slot = upscaler.NextFgSlot();
+            std::shared_ptr<Texture> fg_depth;
+            VkExtent2D depth_ext{};
+            if (upscale::FgDepthResolver* const resolver = upscaler.FgDepthResolver(); resolver != nullptr) {
+                depth_ext = {std::max(1U, (display.width + 3U) / 4U), std::max(1U, (display.height + 3U) / 4U)};
+                if (Result<std::shared_ptr<Texture>> made = upscaler.FgDepth(state.device, fg_slot, depth_ext); made) {
+                    fg_depth = *made;
+                    state.Transition(commands, *fg_depth, VK_IMAGE_LAYOUT_GENERAL);
+                    state.Touch(fg_depth);
+                    if (Result<void> r = resolver->Record(commands, depth.view(), state.LayoutOf(depth),
+                                                          depth.descriptor().sample_count, render, fg_depth->view(),
+                                                          depth_ext);
+                        !r) {
+                        fg_depth.reset();
+                    } else {
+                        state.Transition(commands, *fg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    }
+                }
+            }
+            scene.fg_depth = fg_depth;
+            scene.fg_reproj = inputs.camera;
+            scene.fg_slot = fg_slot;
+            FrameGenCamera pkt;
+            pkt.clip_to_previous = inputs.camera.clip_to_previous_columns;
+            pkt.reset = inputs.camera.reset;
+            if (fg_depth != nullptr) {
+                pkt.depth_view = fg_depth->view();
+                pkt.depth_extent = depth_ext;
+                pkt.depth_keep = fg_depth;
+            }
+            PublishFrameGenScene(std::move(pkt));
+        }
+        if (const std::shared_ptr<Texture>& opaque = upscaler.opaque(); !GetHd530Mods().sgsr2_fast && frame->opaque &&
+                                                                        opaque != nullptr &&
                                                                         opaque->descriptor().width >= render.width &&
                                                                         opaque->descriptor().height >= render.height) {
             state.Transition(commands, *opaque, ShaderImageLayout(*opaque));
@@ -811,6 +973,72 @@ Result<std::shared_ptr<Texture>> CommandBuffer::UpscaleScene(VkCommandBuffer com
         return std::unexpected(again.error());
     }
     return replaced;
+}
+
+Result<void> CommandBuffer::CapturePure3dScene(VkCommandBuffer commands) {
+    State& state = *state_;
+    PassScene& scene = state.scene;
+    if (!GetHd530Mods().framegen || !scene.fg_reproj || scene.color == nullptr || !scene.color->is_drawable()) {
+        return {};
+    }
+    if (!GetHd530Mods().fg_split) {
+        scene.fg_reproj.reset();
+        scene.fg_depth.reset();
+        return {};
+    }
+    Texture& color = *scene.color;
+    const VkExtent3D ext3 = color.LevelExtent(0);
+    const VkExtent2D extent{ext3.width, ext3.height};
+    if (extent.width == 0 || extent.height == 0) {
+        scene.fg_reproj.reset();
+        scene.fg_depth.reset();
+        return {};
+    }
+    SceneUpscaler& upscaler = state.device->upscaler();
+    std::shared_ptr<Texture> pure3d;
+    {
+        const std::lock_guard guard(upscaler.lock());
+        Result<std::shared_ptr<Texture>> made =
+            upscaler.FgPure3d(state.device, scene.fg_slot, color.descriptor(), extent);
+        if (!made) {
+            scene.fg_reproj.reset();
+            scene.fg_depth.reset();
+            return {};
+        }
+        pure3d = *made;
+    }
+    if (state.pass_state->rendering) {
+        state.StopRendering();
+        ++state.counts.splits;
+    }
+    state.Transition(commands, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    state.Transition(commands, *pure3d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    state.Touch(pure3d);
+    VkImageCopy copy{};
+    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {extent.width, extent.height, 1};
+    vkCmdCopyImage(commands, color.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pure3d->image(),
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    state.Transition(commands, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    state.Transition(commands, *pure3d, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    FrameGenCamera pkt;
+    pkt.clip_to_previous = scene.fg_reproj->clip_to_previous_columns;
+    pkt.reset = scene.fg_reproj->reset;
+    pkt.pure3d_view = pure3d->view();
+    pkt.pure3d_extent = extent;
+    pkt.pure3d_keep = std::move(pure3d);
+    if (scene.fg_depth != nullptr) {
+        const VkExtent3D dext3 = scene.fg_depth->LevelExtent(0);
+        pkt.depth_view = scene.fg_depth->view();
+        pkt.depth_extent = {dext3.width, dext3.height};
+        pkt.depth_keep = std::move(scene.fg_depth);
+    }
+    PublishFrameGenScene(std::move(pkt));
+    scene.fg_reproj.reset();
+    scene.fg_depth.reset();
+    return {};
 }
 
 }

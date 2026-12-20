@@ -21,6 +21,7 @@ add_library(nightcap_metal STATIC
   encode.cc
   freer.cc
   gpu_timing.cc
+  hd530_mods.cc
   host_memory.cc
   layer.cc
   pass_trace.cc

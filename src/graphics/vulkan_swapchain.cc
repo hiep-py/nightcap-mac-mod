@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "nightcap/graphics/surface_commits.h"
@@ -53,6 +55,16 @@ Result<VkSemaphore> NewSemaphore(VkDevice device) {
         return VulkanFail("vkCreateSemaphore", result);
     }
     return semaphore;
+}
+
+bool FrameGenEnvEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NIGHTCAP_MOD_FRAMEGEN");
+        if (v == nullptr || v[0] == '\0') return false;
+        const std::string_view sv(v);
+        return sv == "1" || sv == "true" || sv == "on" || sv == "yes";
+    }();
+    return enabled;
 }
 
 }  // namespace
@@ -158,6 +170,7 @@ void VulkanSwapchain::DestroyImages() {
     for (const VkImageView view : views_) vkDestroyImageView(device_.device(), view, nullptr);
     for (const VkSemaphore semaphore : acquire_semaphores_) vkDestroySemaphore(device_.device(), semaphore, nullptr);
     for (const VkSemaphore semaphore : rendered_semaphores_) vkDestroySemaphore(device_.device(), semaphore, nullptr);
+    for (const VkSemaphore semaphore : extra_spares_) vkDestroySemaphore(device_.device(), semaphore, nullptr);
     vkDestroySemaphore(device_.device(), spare_acquire_, nullptr);
     {
         const std::lock_guard guard(waited_lock_);
@@ -167,6 +180,8 @@ void VulkanSwapchain::DestroyImages() {
     images_.clear();
     acquire_semaphores_.clear();
     rendered_semaphores_.clear();
+    extra_spares_.clear();
+    extra_spare_next_ = 0;
     spare_acquire_ = VK_NULL_HANDLE;
 }
 
@@ -226,7 +241,15 @@ Result<bool> VulkanSwapchain::Rebuild() {
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     info.surface = surface_;
-    info.minImageCount = SwapchainImageCount(capabilities.minImageCount, capabilities.maxImageCount);
+    if (FrameGenEnvEnabled()) {
+        const std::uint32_t most =
+            capabilities.maxImageCount == 0 ? std::numeric_limits<std::uint32_t>::max() : capabilities.maxImageCount;
+        info.minImageCount =
+            std::clamp(std::max<std::uint32_t>(6, kPreferredSwapchainImages), std::min(capabilities.minImageCount, most),
+                       most);
+    } else {
+        info.minImageCount = SwapchainImageCount(capabilities.minImageCount, capabilities.maxImageCount);
+    }
     info.imageFormat = format.format;
     info.imageColorSpace = format.colorSpace;
     info.imageExtent = extent;
@@ -288,6 +311,13 @@ Result<bool> VulkanSwapchain::Rebuild() {
     }
     NIGHTCAP_TRY(spare, NewSemaphore(device));
     spare_acquire_ = spare;
+    if (FrameGenEnvEnabled()) {
+        for (int i = 0; i < 4; ++i) {
+            NIGHTCAP_TRY(extra, NewSemaphore(device));
+            extra_spares_.push_back(extra);
+        }
+        extra_spare_next_ = 0;
+    }
     std::fprintf(stderr, "  [vulkan] swapchain %ux%u, %zu images (asked %u), %s\n", extent.width, extent.height,
                  images_.size(), info.minImageCount, PresentModeKhrName(present_mode_));
     return true;
@@ -296,7 +326,58 @@ Result<bool> VulkanSwapchain::Rebuild() {
 std::uint32_t VulkanSwapchain::hold_limit() const {
     const auto images = static_cast<std::uint32_t>(images_.size());
     if (images == 0) return std::numeric_limits<std::uint32_t>::max();
-    return images > surface_min_images_ ? images - surface_min_images_ + 1 : 1;
+    const std::uint32_t base = images > surface_min_images_ ? images - surface_min_images_ + 1 : 1;
+    if (FrameGenEnvEnabled() && images >= 4 && base >= 3) return 2U;
+    return base;
+}
+
+Result<std::optional<VulkanSwapchain::Frame>> VulkanSwapchain::TryAcquireSameGeneration() {
+    if (surface_lost_.load(std::memory_order_acquire) || stale_.load(std::memory_order_acquire) ||
+        swapchain_ == VK_NULL_HANDLE || extra_spares_.empty()) {
+        return std::nullopt;
+    }
+    VkSemaphore chosen = VK_NULL_HANDLE;
+    const std::size_t n = extra_spares_.size();
+    for (std::size_t step = 0; step < n; ++step) {
+        const std::size_t idx = (extra_spare_next_ + step) % n;
+        const VkSemaphore cand = extra_spares_[idx];
+        std::optional<Waited> waited = TakeWaited(cand);
+        if (const std::shared_ptr<const void> owner = waited ? waited->owner.lock() : nullptr) {
+            VkSemaphoreWaitInfo wait{};
+            wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wait.semaphoreCount = 1;
+            wait.pSemaphores = &waited->timeline;
+            wait.pValues = &waited->value;
+            const VkResult done = vkWaitSemaphores(device_.device(), &wait, 0);
+            if (done == VK_TIMEOUT) {
+                NoteWaited(waited->acquired, waited->timeline, waited->value, waited->owner);
+                continue;
+            }
+            if (done != VK_SUCCESS) return VulkanFail("vkWaitSemaphores", done);
+        }
+        chosen = cand;
+        extra_spare_next_ = (idx + 1) % n;
+        break;
+    }
+    if (chosen == VK_NULL_HANDLE) return std::nullopt;
+
+    std::uint32_t index = 0;
+    const VkResult result =
+        vkAcquireNextImageKHR(device_.device(), swapchain_, 0, chosen, VK_NULL_HANDLE, &index);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
+        if (result == VK_ERROR_SURFACE_LOST_KHR) surface_lost_.store(true, std::memory_order_release);
+        stale_.store(true, std::memory_order_release);
+        return std::nullopt;
+    }
+    if (result == VK_TIMEOUT || result == VK_NOT_READY) return std::nullopt;
+    if (result == VK_SUBOPTIMAL_KHR) {
+        stale_.store(true, std::memory_order_release);
+    } else if (result != VK_SUCCESS) {
+        return VulkanFail("vkAcquireNextImageKHR", result);
+    }
+    return Frame{
+        index, images_[index], views_[index], format_.format, extent_, chosen, rendered_semaphores_[index],
+        generation_};
 }
 
 Result<std::optional<VulkanSwapchain::Frame>> VulkanSwapchain::Acquire(std::uint64_t timeout_ns) {

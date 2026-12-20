@@ -4,8 +4,10 @@
 // The command buffer's draws, dispatches and mipmap generation.
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -13,6 +15,7 @@
 #include "ao_scale.h"
 #include "bloom_scale.h"
 #include "command_state.h"
+#include "hd530_mods.h"
 #include "nightcap/metal/upscale.h"
 #include "render_scale.h"
 
@@ -27,6 +30,34 @@ std::uint32_t SetBit(air::SlotKind kind) { return kDirtySets << static_cast<std:
 
 bool PipelineReads(const RenderState& render, air::Stage stage, air::SlotKind kind, std::uint64_t slot) {
     return render.pipeline == nullptr || render.pipeline->layout().Reads(stage, kind, slot);
+}
+
+bool ShouldSkipDraw(const RenderPipeline* pipeline) {
+    if (pipeline == nullptr) return false;
+    const std::uint8_t flags = pipeline->skip_flags();
+    if (flags == kSkipNone) return false;
+    const Hd530Mods& mods = GetHd530Mods();
+    if ((flags & kSkipAo) != 0 && mods.ao_off) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) std::fprintf(stderr, "[nightcap-mod] AO passes disabled\n");
+        return true;
+    }
+    if ((flags & kSkipSunRays) != 0 && mods.skip_sunrays) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) std::fprintf(stderr, "[nightcap-mod] SunRays passes disabled\n");
+        return true;
+    }
+    if ((flags & kSkipClouds) != 0 && mods.skip_clouds) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) std::fprintf(stderr, "[nightcap-mod] Clouds passes disabled\n");
+        return true;
+    }
+    if ((flags & kSkipDof) != 0 && mods.skip_dof) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) std::fprintf(stderr, "[nightcap-mod] DoF passes disabled\n");
+        return true;
+    }
+    return false;
 }
 
 bool PipelineFetches(const RenderState& render, air::Stage stage, std::uint64_t slot) {
@@ -613,11 +644,16 @@ Result<void> CommandBuffer::Draw(Primitive primitive, std::uint32_t first, std::
         tape->Draw(primitive, first, count, instances, base_instance);
         return {};
     }
+    if (state_->pass_state->skip_pass) return {};
+    if (ShouldSkipDraw(state_->render.pipeline.get())) return {};
     NIGHTCAP_TRY_VOID(CaptureSolidScene());
     NIGHTCAP_TRY(commands, PrepareDraw(primitive));
     NIGHTCAP_TRY(replaced, UpscaleScene(commands, primitive));
     vkCmdDraw(commands, count, instances, first, base_instance);
-    if (replaced != nullptr) SetTexture(air::Stage::kFragment, 0, replaced);
+    if (replaced != nullptr) {
+        SetTexture(air::Stage::kFragment, 0, replaced);
+        NIGHTCAP_TRY_VOID(CapturePure3dScene(commands));
+    }
     return {};
 }
 
@@ -644,10 +680,12 @@ Result<void> CommandBuffer::DrawIndexed(Primitive primitive, std::uint32_t count
         tape->DrawIndexed(primitive, count, wide, indices, offset, instances, base_vertex, base_instance);
         return {};
     }
+    if (state_->pass_state->skip_pass) return {};
     const std::uint64_t bytes = std::uint64_t{count} * (wide ? 4 : 2);
     if (indices == nullptr || offset > indices->length() || bytes > indices->length() - offset) {
         return fail("a draw's indices are outside its index buffer");
     }
+    if (ShouldSkipDraw(state_->render.pipeline.get())) return {};
     NIGHTCAP_TRY_VOID(CaptureSolidScene());
     NIGHTCAP_TRY(commands, PrepareDraw(primitive));
     NIGHTCAP_TRY(replaced, UpscaleScene(commands, primitive));
@@ -660,7 +698,10 @@ Result<void> CommandBuffer::DrawIndexed(Primitive primitive, std::uint32_t count
         if (indices->FirstUseBy(state_->id)) state_->submission.keep.push_back(indices);
     }
     vkCmdDrawIndexed(commands, count, instances, 0, base_vertex, base_instance);
-    if (replaced != nullptr) SetTexture(air::Stage::kFragment, 0, replaced);
+    if (replaced != nullptr) {
+        SetTexture(air::Stage::kFragment, 0, replaced);
+        NIGHTCAP_TRY_VOID(CapturePure3dScene(commands));
+    }
     return {};
 }
 
@@ -681,6 +722,11 @@ Result<void> CommandBuffer::Dispatch(std::shared_ptr<ComputePipeline> pipeline,
                    [pipeline = std::move(pipeline), groups, threads_per_group](CommandBuffer& to) {
                        return to.Dispatch(pipeline, groups, threads_per_group);
                    });
+        return {};
+    }
+    if (pipeline->ao_slots() && GetHd530Mods().ao_off) {
+        static std::atomic<bool> told_ao_cs_off{false};
+        if (!told_ao_cs_off.exchange(true)) std::fprintf(stderr, "[nightcap-mod] AO compute upsampler disabled\n");
         return {};
     }
     NIGHTCAP_TRY(made, pipeline->Get(threads_per_group));

@@ -3,6 +3,11 @@
 
 #include "nightcap/upscale/sharpen.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+
 #include "shaders.inc"
 #include "vulkan_parts.h"
 
@@ -12,11 +17,131 @@ using graphics::VulkanFail;
 
 namespace {
 
-constexpr parts::Binding kBindings[] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}};
+constexpr parts::Binding kBindings[] = {
+    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
+    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}};
 
 struct RegionPush {
     std::int32_t used[2];
+    float vibrance;
+    float contrast;
+    float deband;
+    float fake_bloom;
+    float haze;
+    float vignette;
+    float warmth;
+    float shadow_lift;
+    float has_depth;
+    float spatial_upscale;
+    float fxaa;
+    float contact_ao;
+    float clarity;
+    float aces;
 };
+static_assert(sizeof(RegionPush) == 64);
+
+struct GradeParams {
+    float vibrance = 0.0F;
+    float contrast = 0.0F;
+    float deband = 0.0F;
+    float fake_bloom = 0.0F;
+    float haze = 0.0F;
+    float vignette = 0.0F;
+    float warmth = 0.0F;
+    float shadow_lift = 0.0F;
+    float fxaa = 0.0F;
+    float contact_ao = 0.0F;
+    float clarity = 0.0F;
+    float aces = 0.0F;
+    const char* preset = "off";
+};
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+        if (ca != b[i]) return false;
+    }
+    return true;
+}
+
+const GradeParams& GetGradeParams() {
+    static const GradeParams params = [] {
+        GradeParams out;
+        if (const char* fxaa_env = std::getenv("NIGHTCAP_MOD_FXAA"); fxaa_env != nullptr && fxaa_env[0] != '\0') {
+            if (EqualsIgnoreCase(fxaa_env, "1") || EqualsIgnoreCase(fxaa_env, "true") ||
+                EqualsIgnoreCase(fxaa_env, "on") || EqualsIgnoreCase(fxaa_env, "yes")) {
+                out.fxaa = 1.0F;
+            } else if (EqualsIgnoreCase(fxaa_env, "0") || EqualsIgnoreCase(fxaa_env, "false") ||
+                       EqualsIgnoreCase(fxaa_env, "off") || EqualsIgnoreCase(fxaa_env, "no")) {
+                out.fxaa = 0.0F;
+            } else {
+                char* end = nullptr;
+                const float f = std::strtof(fxaa_env, &end);
+                if (end != fxaa_env) out.fxaa = std::clamp(f, 0.0F, 1.0F);
+            }
+        }
+
+        const char* master = std::getenv("NIGHTCAP_MOD_RESHADE");
+        const bool enabled = master != nullptr &&
+                             (EqualsIgnoreCase(master, "1") || EqualsIgnoreCase(master, "true") ||
+                              EqualsIgnoreCase(master, "on"));
+        if (!enabled) {
+            if (out.fxaa > 0.0F) {
+                std::fprintf(stderr, "[nightcap-mod] Fast 1-Pass FXAA Lite: %.2f\n", out.fxaa);
+            }
+            return out;
+        }
+
+        const float fxaa_saved = out.fxaa;
+        const char* preset_env = std::getenv("NIGHTCAP_MOD_PRESET");
+        if (preset_env != nullptr && preset_env[0] != '\0') {
+            if (EqualsIgnoreCase(preset_env, "hd530")) {
+                out = {0.20F, 0.08F, 1.0F, 0.00F, 0.00F, 0.07F, 0.03F, 0.00F, fxaa_saved, 0.00F, 0.22F, 0.35F, "hd530"};
+            } else if (EqualsIgnoreCase(preset_env, "cinema")) {
+                out = {0.18F, 0.12F, 1.0F, 0.16F, 0.08F, 0.10F, 0.04F, 0.00F, fxaa_saved, 0.30F, 0.18F, 0.30F, "cinema"};
+            } else if (EqualsIgnoreCase(preset_env, "anime")) {
+                out = {0.30F, 0.08F, 1.0F, 0.22F, 0.07F, 0.00F, 0.03F, 0.02F, fxaa_saved, 0.30F, 0.18F, 0.30F, "anime"};
+            } else if (EqualsIgnoreCase(preset_env, "crisp")) {
+                out = {0.12F, 0.06F, 1.0F, 0.00F, 0.00F, 0.00F, 0.00F, 0.00F, fxaa_saved, 0.00F, 0.20F, 0.00F, "crisp"};
+            } else if (EqualsIgnoreCase(preset_env, "night")) {
+                out = {0.16F, 0.10F, 1.0F, 0.26F, 0.06F, 0.08F, -0.04F, 0.04F, fxaa_saved, 0.30F, 0.18F, 0.30F, "night"};
+            } else {
+                out.preset = "custom";
+            }
+        } else {
+            out = {0.18F, 0.12F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, fxaa_saved, 0.0F, 0.0F, 0.0F, "custom"};
+        }
+
+        auto override_float = [](const char* name, float& target, float lo, float hi) {
+            const char* v = std::getenv(name);
+            if (v == nullptr || v[0] == '\0') return;
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end != v) target = std::clamp(f, lo, hi);
+        };
+        override_float("NIGHTCAP_MOD_VIBRANCE", out.vibrance, -0.5F, 1.0F);
+        override_float("NIGHTCAP_MOD_CONTRAST", out.contrast, 0.0F, 0.5F);
+        override_float("NIGHTCAP_MOD_DEBAND", out.deband, 0.0F, 1.0F);
+        override_float("NIGHTCAP_MOD_FAKE_BLOOM", out.fake_bloom, 0.0F, 1.0F);
+        override_float("NIGHTCAP_MOD_HAZE", out.haze, 0.0F, 0.5F);
+        override_float("NIGHTCAP_MOD_VIGNETTE", out.vignette, 0.0F, 0.5F);
+        override_float("NIGHTCAP_MOD_WARMTH", out.warmth, -0.25F, 0.25F);
+        override_float("NIGHTCAP_MOD_SHADOW_LIFT", out.shadow_lift, 0.0F, 0.25F);
+        override_float("NIGHTCAP_MOD_CONTACT_AO", out.contact_ao, 0.0F, 1.0F);
+        override_float("NIGHTCAP_MOD_CLARITY", out.clarity, 0.0F, 1.0F);
+        override_float("NIGHTCAP_MOD_ACES", out.aces, 0.0F, 1.0F);
+
+        std::fprintf(stderr,
+                     "[nightcap-mod] shader-pack (%s): vib=%.2f con=%.2f bloom=%.2f haze=%.2f vig=%.2f warm=%.2f "
+                     "lift=%.2f fxaa=%.2f ao=%.2f cl=%.2f aces=%.2f deband=%s\n",
+                     out.preset, out.vibrance, out.contrast, out.fake_bloom, out.haze, out.vignette, out.warmth,
+                     out.shadow_lift, out.fxaa, out.contact_ao, out.clarity, out.aces,
+                     out.deband > 0.0F ? "on" : "off");
+        return out;
+    }();
+    return params;
+}
 
 }  // namespace
 
@@ -39,7 +164,7 @@ Result<void> Sharpener::Init() {
     vertex_ = vertex;
     NIGHTCAP_TRY(fragment, parts::Module(device, kSaRcasFragment));
     fragment_ = fragment;
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool.maxSets = 1;
@@ -146,7 +271,8 @@ Result<VkPipeline> Sharpener::PipelineFor(const DrawTarget& target) {
 }
 
 Result<void> Sharpener::Draw(VkCommandBuffer commands, VkImageView picture, VkImageLayout layout, VkExtent2D used,
-                             const DrawTarget& target, const VkViewport& viewport, const VkRect2D& scissor) {
+                             const DrawTarget& target, const VkViewport& viewport, const VkRect2D& scissor,
+                             VkImageView depth, VkImageLayout depth_layout, bool spatial_upscale) {
     if (target.color_count == 0) return fail("SA-RCAS draws into a colour target");
     if (used.width == 0 || used.height == 0) return fail("SA-RCAS needs a picture");
     NIGHTCAP_TRY(pipeline, PipelineFor(target));
@@ -161,11 +287,29 @@ Result<void> Sharpener::Draw(VkCommandBuffer commands, VkImageView picture, VkIm
     if (const VkResult result = vkAllocateDescriptorSets(device_.device(), &allocate, &set); result != VK_SUCCESS) {
         return VulkanFail("vkAllocateDescriptorSets", result);
     }
+    const bool has_depth = depth != VK_NULL_HANDLE;
     parts::Writes writes;
     writes.Sampled(set, 0, linear_, picture, layout);
+    writes.Sampled(set, 1, linear_, has_depth ? depth : picture, has_depth ? depth_layout : layout);
     writes.Send(device_.device());
 
-    const RegionPush push{{static_cast<std::int32_t>(used.width), static_cast<std::int32_t>(used.height)}};
+    const GradeParams& grade = GetGradeParams();
+    const RegionPush push{
+        {static_cast<std::int32_t>(used.width), static_cast<std::int32_t>(used.height)},
+        grade.vibrance,
+        grade.contrast,
+        grade.deband,
+        grade.fake_bloom,
+        grade.haze,
+        grade.vignette,
+        grade.warmth,
+        grade.shadow_lift,
+        has_depth ? 1.0F : 0.0F,
+        spatial_upscale ? 1.0F : 0.0F,
+        grade.fxaa,
+        grade.contact_ao,
+        grade.clarity,
+        grade.aces};
     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(commands, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
